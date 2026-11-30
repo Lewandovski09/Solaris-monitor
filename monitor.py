@@ -1870,7 +1870,7 @@ def once_days(p, key, t, days):
 
 
 def staff_weekly(api, tg, st, t):
-    """Понедельник после 9:00: сводка недели по станциям и список, кому что предложить."""
+    """Понедельник после 9:00: список, кому что предложить. (Сводка недели по станциям не отправляется.)"""
     wk = t.strftime("%G-%V")
     if t.weekday() != 0 or t.hour < 9 or st.get("staff_week") == wk:
         return
@@ -1897,8 +1897,7 @@ def staff_weekly(api, tg, st, t):
         if gh > 0.05 and gen_ready(p):
             line += f" · генератор {gh:.1f} ч"
         week.append(line)
-    if week:
-        tg.staff_msg("📋 <b>Неделя по станциям</b>\n" + "\n".join(week))
+    # «Неделя по станциям» в группу больше не отправляется (решение владельца 30.11.2026)
     leads = sales_leads(api, st, t)
     if leads:
         tg.staff_msg("💼 <b>Кому что предложить</b> (по данным станций)\n\n" + "\n\n".join(leads) + SALES_HOW)
