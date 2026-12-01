@@ -4661,7 +4661,25 @@ def peek(api, st):
                 hist[str(gran)] = api.history(int(sid), 3 if gran == 31 else gran, a_, b_)
             except Exception as e:
                 hist[str(gran)] = {"error": str(e)[-120:]}
+        al = {}  # журналы аварий: станции и каждого устройства (инвертор, АКБ, модули), за 24 ч
+        t1 = time.time()
+        try:
+            al["station"] = api.alerts(int(sid), t1 - 86400, t1 + 600)
+        except Exception as e:
+            al["station"] = {"error": str(e)[-120:]}
+        for d in s.get("deviceListItems") or []:
+            dsn = str(d.get("deviceSn"))
+            try:
+                al[dsn] = api._post("/device/alertList", {"deviceSn": dsn, "startTimestamp": int(t1 - 86400), "endTimestamp": int(t1 + 600), "page": 1, "size": 50})
+            except Exception as e:
+                al[dsn] = {"error": str(e)[-120:]}
+        others = [str(d.get("deviceSn")) for d in s.get("deviceListItems") or [] if str(d.get("deviceType", "")).upper() != "INVERTER"]
+        try:
+            odev = api.device_latest(others) if others else {}
+        except Exception as e:
+            odev = {"error": str(e)[-80:]}
         out["stations"].append({"sid": sid, "name": p.get("name"), "inverters": dev, "latest": lt, "history": hist,
+                                "devices": s.get("deviceListItems"), "other_latest": odev, "alerts": al,
                                 "units": {sn: api.units.get(sn) for sn in sns},
                                 "memory": {k: v for k, v in p.items() if k not in ("clients", "names", "joins", "code", "nosched", "off_snap")},
                                 "log": [x for x in st["log"] if x.get("sid") == sid][-10:]})
