@@ -38,7 +38,7 @@ jobs:
       STALE_MIN: ${{ vars.STALE_MIN }}
       STATE_FILE: /tmp/solaris-state.json
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - name: Проверка секретов
         run: |
@@ -48,7 +48,7 @@ jobs:
           if [ -n "$missing" ]; then exit 1; fi
 
       - name: Достать свежую память из кэша
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v5
         with:
           path: /tmp/solaris-cache
           key: state-none
@@ -106,7 +106,7 @@ jobs:
 
       - name: Сохранить память в кэш
         if: always()
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v5
         with:
           path: /tmp/solaris-cache
           key: state-${{ github.run_id }}-${{ github.run_attempt }}

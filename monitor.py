@@ -28,8 +28,15 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 STATE = os.environ.get("STATE_FILE") or os.path.join(HERE, "state.json")
 BASE = {"EU": "https://eu1-developer.deyecloud.com/v1.0",
         "US": "https://us1-developer.deyecloud.com/v1.0"}
-DTEK_URL = os.environ.get("DTEK_URL") or \
-    "https://raw.githubusercontent.com/Baskerville42/outage-data-ua/main/data/odesa.json"
+# Источники графиков ДТЭК (один формат outage-data-ua). Берётся самый свежий.
+# 04.12.2026 Baskerville42/outage-data-ua пропал (переехал в uapowerguardkit и там упёрся в лимит 100 ГБ GitHub,
+# данные застыли на 02.12), поэтому источников несколько. DTEK_URL (через запятую) заменяет список.
+DTEK_URLS = [u.strip() for u in (os.environ.get("DTEK_URL") or "").split(",") if u.strip()] or [
+    "https://raw.githubusercontent.com/uapowerguardkit/outage-data-ua/main/data/odesa.json",
+    "https://raw.githubusercontent.com/osinniy/outage-data-ua-clean/main/data/odesa.json",
+    "https://raw.githubusercontent.com/Baskerville42/outage-data-ua/main/data/odesa.json",
+]
+DTEK_MAX_AGE_H = 6  # источник, не обновлявшийся дольше, считается остановившимся
 OK_STATUS = ("NORMAL", "ONLINE", "1", "ALL_ONLINE")
 EMERGENCY = re.compile(r"екстрен|аварійн|экстрен|аварийн", re.I)
 EMERGENCY_NEG = re.compile(r"(уникн\w*|запобіг\w*|избежа\w*|без)\s+(\S+\s+){0,3}?(екстрен|аварійн|экстрен|аварийн)", re.I)
@@ -345,10 +352,33 @@ def fmt_intervals(sl):
     return txt
 
 
+def _dtek_age_h(d):
+    try:
+        t = datetime.fromisoformat(str(d.get("lastUpdated")).replace("Z", "+00:00"))
+        return (datetime.now(timezone.utc) - t).total_seconds() / 3600
+    except Exception:
+        return 1e9
+
+
 def fetch_dtek():
-    r = requests.get(DTEK_URL, timeout=25)
-    r.raise_for_status()
-    d = r.json()
+    """Скачивает графики из всех источников и берёт самый свежий. Если живого нет — исключение (сбой ДТЭК)."""
+    best, errs = None, []
+    for url in DTEK_URLS:
+        try:
+            r = requests.get(url, timeout=25)
+            r.raise_for_status()
+            d = r.json()
+            if not isinstance((d.get("fact") or {}).get("data"), dict):
+                raise ValueError("нет fact.data")
+            if best is None or _dtek_age_h(d) < _dtek_age_h(best[1]):
+                best = (url, d)
+        except Exception as e:
+            errs.append(f"{url.split('/')[3]}: {type(e).__name__}")
+    if best is None:
+        raise RuntimeError("графики ДТЭК: " + "; ".join(errs))
+    if _dtek_age_h(best[1]) > DTEK_MAX_AGE_H:
+        raise RuntimeError(f"графики ДТЭК устарели: {best[1].get('lastUpdated')}")
+    d = best[1]
     days = {}
     for ts, per_queue in ((d.get("fact") or {}).get("data") or {}).items():
         try:
@@ -357,7 +387,8 @@ def fetch_dtek():
             continue
         days[day] = {q: slots(v) for q, v in (per_queue or {}).items()}
     return {"days": days, "attention": ((d.get("attention") or {}).get("text") or "").strip(),
-            "updated": (d.get("fact") or {}).get("update") or "", "at": d.get("lastUpdated") or ""}
+            "updated": (d.get("fact") or {}).get("update") or "", "at": d.get("lastUpdated") or "",
+            "src": best[0].split("/")[3]}
 
 
 def planned_now(dtek, q, t, margin_min=40):
@@ -4861,7 +4892,7 @@ def main():
             st["dtek"]["fail_sent"] = True
             tg.staff_msg("⚠️ Графики ДТЭК не загружаются уже час. Отключения по станциям по-прежнему отслеживаются, "
                          "но «по графику / вне графика» и напоминания сейчас не работают. Источник графиков — сторонний проект "
-                         "Baskerville42/outage-data-ua; бот напишет, когда графики вернутся.")
+                         "outage-data-ua (uapowerguardkit и копия osinniy); бот напишет, когда графики вернутся.")
     api = Deye()
     api.history = cached_history(st, api.history)  # история Deye с кэшем на 20 минут
     if mode == "cmd":
