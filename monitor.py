@@ -1083,6 +1083,32 @@ def queue_grid(prefix, extra=None):
     return {"inline_keyboard": rows}
 
 
+def pending_prompt(tg, st, sid, chat):
+    """Клиент открыл ссылку, а очереди у станции нет: подключение только после выбора очереди."""
+    p = st["stations"][sid]
+    tg.send(chat, f"Вітаємо! Щоб підключитися до <b>{esc(p.get('title') or p.get('name'))}</b>, оберіть вашу чергу ДТЕК — "
+                  "без неї бот не знатиме ваш графік відключень. Після вибору черги підключення завершиться.",
+            queue_grid(f"cq:{sid}:", {"text": "Не знаю свою чергу", "callback_data": "cq:?"}))
+
+
+def finalize_join(tg, st, sid, chat):
+    """Очередь есть - клиент становится подключённым: логотип, памятка, одно сообщение в группу."""
+    p = st["stations"][sid]
+    j = (p.get("pending") or {}).pop(chat, None) or {}
+    if chat in (p.get("clients") or []):
+        return
+    who = j.get("who") or (p.get("names") or {}).get(chat) or "клиент"
+    p.setdefault("clients", []).append(chat)
+    title = esc(p.get("title") or p.get("name"))
+    q = queue_key(p.get("queue")).replace("GPV", "")
+    tg.photo(chat, os.path.join(HERE, "assets", "logo.jpg"),
+             f"✅ Підключено: <b>{title}</b>, черга ДТЕК {q}.\nСюди надходитимуть повідомлення, коли на об'єкті вимикають і вмикають світло, графіки ДТЕК і звіт за місяць.", KEYBOARD)
+    if tg.send(chat, client_help(st, chat), KEYBOARD) and tg.last_id:  # памятку закрепляем вверху чата
+        tg.call("pinChatMessage", chat_id=chat, message_id=tg.last_id, disable_notification=True)
+        st.setdefault("memo_v", {})[chat] = MEMO_V
+    tg.staff_msg(f"👤 {who} подключился к <b>{title}</b>. Очередь ДТЭК {q}.")
+
+
 def ask_queue(tg, st, chat, change=False, sid=None):
     mine = [k for k, p in st["stations"].items() if chat in (p.get("clients") or [])]
     if sid is None and len(mine) > 1:  # несколько объектов - сначала выбрать объект
@@ -1346,7 +1372,10 @@ def callback(tg, st, chat, data, who, dtek, api=None):
         return
     if kind == "cq":  # клиент выбрал очередь
         if rest == "?":
-            tg.send(chat, HOWTO + "\n\nКоли дізнаєтесь — натисніть «" + BTN_QUEUE + "» і оберіть її.", KEYBOARD)
+            if any(chat in (p.get("pending") or {}) for p in st["stations"].values()):
+                tg.send(chat, HOWTO + "\n\nКоли дізнаєтесь — напишіть номер черги сюди, наприклад 3.1, або оберіть її кнопкою вище.")
+            else:
+                tg.send(chat, HOWTO + "\n\nКоли дізнаєтесь — натисніть «" + BTN_QUEUE + "» і оберіть її.", KEYBOARD)
         else:
             c_sid, _, q = rest.rpartition(":")
             client_queue(tg, st, chat, q, who, c_sid or None)
@@ -2137,6 +2166,31 @@ def month_social(api, tg, st, t):
 
 
 MEMO_V = 2  # версия закреплённой памятки; v2 - без контакта техподдержки, вопросы через «Допомога»
+
+
+def pending_sync(tg, st, t):
+    """Открыли ссылку, но не выбрали очередь: не подключены. Очередь поставил сотрудник - подключаем;
+    через 30 минут - одно сообщение в группу; через 7 дней ожидание снимается."""
+    if not st.get("mig_pending"):  # один раз: подключённых без очереди переводим в ожидание (правило владельца)
+        for sid, p in st["stations"].items():
+            p.pop("joins", None)
+            if not queue_key(p.get("queue")):
+                for c in list(p.get("clients") or []):
+                    p["clients"].remove(c)
+                    p.setdefault("pending", {})[c] = {"who": (p.get("names") or {}).get(c, "клиент"), "at": t.isoformat(), "told": True}
+                    pending_prompt(tg, st, sid, c)
+        st["mig_pending"] = True
+    for sid, p in st["stations"].items():
+        for c, j in list((p.get("pending") or {}).items()):
+            age = (t - datetime.fromisoformat(j["at"])).total_seconds()
+            if queue_key(p.get("queue")):
+                finalize_join(tg, st, sid, c)
+            elif age > 7 * 86400:
+                p["pending"].pop(c, None)
+            elif age > 1800 and not j.get("told"):
+                j["told"] = True
+                tg.send(tg.staff, f"👤 {j.get('who', 'клиент')} открыл ссылку на <b>{esc(p.get('title') or p.get('name'))}</b>, но не выбрал очередь ДТЭК — "
+                                  "поэтому <b>не подключён</b>. Если знаете очередь объекта, выберите — клиент подключится сам:", queue_grid(f"q:{sid}:"))
 
 
 def memo_sync(tg, st, t):
@@ -2966,20 +3020,12 @@ def handle_message(tg, st, chat, text, who, dtek=None, api=None, msg=None):
                 if not queue_key(p.get("queue")):
                     ask_queue(tg, st, chat, sid=sid)
                 return
-            p.setdefault("clients", []).append(chat)
-            title = esc(p.get("title") or p.get("name"))
-            ask = ""
-            tg.photo(chat, os.path.join(HERE, "assets", "logo.jpg"),
-                     f"✅ Підключено: <b>{title}</b>.\nСюди надходитимуть повідомлення, коли на об'єкті вимикають і вмикають світло, графіки ДТЕК і звіт за місяць.{ask}", KEYBOARD)
-            if tg.send(chat, client_help(st, chat), KEYBOARD) and tg.last_id:  # памятку закрепляем вверху чата
-                tg.call("pinChatMessage", chat_id=chat, message_id=tg.last_id, disable_notification=True)
-                st.setdefault("memo_v", {})[chat] = MEMO_V
-            if not queue_key(p.get("queue")):
-                ask_queue(tg, st, chat)
+            # Без очереди ДТЭК не подключаем: клиент сначала выбирает очередь, потом становится клиентом
+            p.setdefault("pending", {})[chat] = {"who": who, "at": now().isoformat()}
             if queue_key(p.get("queue")):
-                tg.staff_msg(f"👤 {who} подключился к <b>{title}</b>. Очередь ДТЭК {p['queue'].replace('GPV', '')}.")
-            else:  # ждём, пока пришлёт очередь, и напишем одним сообщением
-                p.setdefault("joins", {})[chat] = {"who": who, "at": now().isoformat()}
+                finalize_join(tg, st, sid, chat)  # очередь у станции уже есть
+            else:
+                pending_prompt(tg, st, sid, chat)
         elif cmd in ("/status", "/grafik", "/help", "/info") and is_client:
             tg.send(chat, {"/status": lambda: client_status(st, chat, api), "/grafik": lambda: client_schedule(st, chat, dtek),
                            "/help": help_prompt, "/info": lambda: client_help(st, chat)}[cmd](), KEYBOARD)
@@ -3022,6 +3068,7 @@ def handle_message(tg, st, chat, text, who, dtek=None, api=None, msg=None):
             tg.send(chat, "Сповіщення вимкнено. Щоб увімкнути знову, відкрийте посилання від менеджера." if n else "Ви не були підключені.", {"remove_keyboard": True})
             for p in st["stations"].values():
                 (p.get("joins") or {}).pop(chat, None)
+                (p.get("pending") or {}).pop(chat, None)
             if n:
                 tg.staff_msg(f"👤 {who} отключил уведомления.")
 
@@ -3194,10 +3241,21 @@ HOWTO = ("Дізнатися чергу просто, це 1 хвилина:\n"
 def client_queue(tg, st, chat, text, who, sid=None):
     """Клиент прислал очередь («3.1», «очередь 3,1», «3 1») или что-то другое."""
     mine = [k for k, p in st["stations"].items() if chat in (p.get("clients") or [])]
+    pend = [k for k, p in st["stations"].items() if chat in (p.get("pending") or {})]
+    m = re.search(r"(?<!\d)([1-6])\s*[.,/ ]\s*([12])(?!\d)", text or "")
+    if pend and (sid in pend or not mine):  # ещё не подключён: ждём очередь
+        sid = sid if sid in pend else pend[0]
+        if not m:
+            pending_prompt(tg, st, sid, chat)
+            return
+        p = st["stations"][sid]
+        if not queue_key(p.get("queue")):
+            p["queue"] = f"GPV{m.group(1)}.{m.group(2)}"
+        finalize_join(tg, st, sid, chat)
+        return
     if not mine:
         tg.send(chat, "Вітаємо! Це бот сповіщень Solaris. Щоб підключитися, відкрийте посилання, яке вам надіслав менеджер.")
         return
-    m = re.search(r"(?<!\d)([1-6])\s*[.,/ ]\s*([12])(?!\d)", text or "")
     if not m:
         if queue_key(st["stations"][mine[0]].get("queue")) and len(mine) == 1:
             q = st["stations"][mine[0]]["queue"].replace("GPV", "")
@@ -3426,6 +3484,7 @@ def staff_command(tg, st, cmd, arg):
             return
         tg.clients(S[sid].get("clients"), "Сповіщення по об'єкту вимкнено менеджером.", urgent=True)
         S[sid]["clients"], S[sid]["code"] = [], secrets.token_urlsafe(9)
+        S[sid].pop("pending", None)
         tg.staff_msg(f"✅ <b>{esc(S[sid].get('name'))}</b>: клиенты отключены. Новая ссылка:\nhttps://t.me/{bot}?start={S[sid]['code']}")
     elif cmd == "/contact":
         st.pop("contact", None)
@@ -4088,6 +4147,7 @@ def blocked_clients(tg, st):
             if chat in (p.get("clients") or []):
                 p["clients"].remove(chat)
                 (p.get("joins") or {}).pop(chat, None)
+                (p.get("pending") or {}).pop(chat, None)
                 who = (p.get("names") or {}).pop(chat, None) or "клиент"
                 tg.staff_msg(f"🚫 {who} заблокировал бота или удалил чат с ним — уведомления по <b>{esc(p.get('title') or p.get('name'))}</b> ему больше не доходят, он отключён от станции.\n"
                              f"Если это случайно, отправьте ему ссылку заново: <code>/link {esc(p.get('name'))}</code>"
@@ -4594,16 +4654,7 @@ def check(api, tg, st, dtek):
         st["alerts_at"] = t.isoformat()
     firmware_mismatch(tg, st)
     write_fields(st, fields)
-    # клиенты, которые подключились, но за 30 минут так и не прислали очередь
-    for sid, p in st["stations"].items():
-        for chat_id, j in list((p.get("joins") or {}).items()):
-            if (t - datetime.fromisoformat(j["at"])).total_seconds() > 1800:
-                head = f"👤 {j['who']} подключился к <b>{esc(p.get('title') or p.get('name'))}</b>."
-                if queues(p):  # очередь за это время поставил другой клиент или сотрудник
-                    tg.staff_msg(f"{head} Очередь ДТЭК {' и '.join(q.replace('GPV', '') for q in queues(p))}.")
-                else:
-                    tg.send(tg.staff, f"{head} Очередь ДТЭК не указана ни им, ни другими клиентами. Выберите:", queue_grid(f"q:{sid}:"))
-                p["joins"].pop(chat_id)
+    safe(tg, st, "клиенты без очереди", pending_sync, tg, st, t)
     morning(tg, st, dtek, t)
     safe(tg, st, "недельный отчёт о выработке", pv_weekly, api, tg, st, t)
     safe(tg, st, "дневная сводка выработки", pv_daily, api, tg, st, t)
@@ -4835,7 +4886,7 @@ def peek(api, st):
         out["stations"].append({"sid": sid, "name": p.get("name"), "inverters": dev, "latest": lt, "history": hist,
                                 "devices": s.get("deviceListItems"), "other_latest": odev, "alerts": al,
                                 "units": {sn: api.units.get(sn) for sn in sns},
-                                "memory": {k: v for k, v in p.items() if k not in ("clients", "names", "joins", "code", "nosched", "off_snap")},
+                                "memory": {k: v for k, v in p.items() if k not in ("clients", "names", "joins", "pending", "code", "nosched", "off_snap")},
                                 "log": [x for x in st["log"] if x.get("sid") == sid][-10:]})
     chats = sorted({str(c) for p in st["stations"].values() for c in p.get("clients") or []})
     out["keyboards"] = [[[b["text"] for b in row] for row in kb_for(st, c)["keyboard"]] for c in chats]  # без айди чатов
