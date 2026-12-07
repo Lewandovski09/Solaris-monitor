@@ -1934,7 +1934,118 @@ def staff_weekly(api, tg, st, t):
         tg.staff_msg("💼 <b>Кому что предложить</b> (по данным станций)\n\n" + "\n\n".join(leads) + SALES_HOW)
 
 
-SALES_HOW = "\n\nКак посчитано: покупка из сети и потребление за 30 дней из Deye; отключения и заряд — по журналу бота; нагрузка — по проверкам."
+SALES_HOW = ("\n\nКак посчитано: панели — по году, а не по текущему месяцу: выработка, потребление и покупка из сети помесячно "
+             "за 12 месяцев из Deye (месяцы без данных — по типичной выработке панелей в Одессе). Добавку предлагаем, только если за год "
+             "в дело идёт не меньше 70% её энергии: летом нынешние панели с АКБ часто уже закрывают всё, и лишние панели там работают впустую. "
+             "Отключения и заряд — по журналу бота; нагрузка — по проверкам.")
+
+# Типичная выработка 1 кВт панелей в Одессе по месяцам (кВт·ч, юг, наклон ~35°, с потерями), январь…декабрь
+ODESA_KWP = (52, 68, 109, 136, 160, 162, 172, 163, 128, 98, 55, 43)
+MDAYS = (31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
+SUMMER = (5, 6, 7, 8)
+
+
+def year_months(api, sid, t):
+    """Помесячные строки Deye за последние 12 месяцев (текущий неполный): {(год, месяц): hrow}. Запросы по календарным годам."""
+    y, m = t.year, t.month - 11
+    if m <= 0:
+        y, m = y - 1, m + 12
+    spans = [(f"{y}-{m:02d}", f"{y}-12"), (f"{t.year}-01", t.strftime("%Y-%m"))] if y < t.year else [(f"{y}-{m:02d}", t.strftime("%Y-%m"))]
+    out = {}
+    for a, b in spans:
+        for r in api.history(int(sid), 3, a, b):
+            try:
+                k = (int(num(r.get("year"))), int(num(r.get("month"))))
+            except Exception:
+                continue
+            out[k] = hrow(r)
+            g = port_gen(sid, f"{k[0]:04d}-{k[1]:02d}")
+            if g:
+                out[k]["gen"] = max(0.0, out[k]["gen"] - g)
+    return out
+
+
+def year_model(api, sid, p, t):
+    """Годовая картина объекта по календарным месяцам 1…12: потребление U, выработка нынешних панелей G, нужда в сети N (кВт·ч за месяц).
+    Месяцы с данными Deye — по факту (пересчитано на полный месяц), без данных — оценка. None, если данных нет совсем."""
+    rows = year_months(api, sid, t)
+    per = {}  # месяц -> (потребление/день, выработка/день, покупка/день)
+    for (y, m), r in rows.items():
+        if not r.get("use"):
+            continue
+        days = max(0.5, t.day - 0.5) if (y, m) == (t.year, t.month) else MDAYS[m - 1]
+        per[m] = (r["use"] / days, (r.get("gen") or 0) / days, (r.get("buy") or 0) / days, days / MDAYS[m - 1])
+    if len(per) >= 3:  # первый месяц станции бывает неполным — выбросить, если сильно ниже остальных
+        med = sorted(v[0] for v in per.values())[len(per) // 2]
+        for m in [m for m, v in per.items() if v[0] < 0.5 * med]:
+            per.pop(m)
+    if not per:
+        return None
+    avg_use = sum(v[0] for v in per.values()) / len(per)
+    pv = bool(p.get("has_pv")) and any(v[1] > 0 for v in per.values())
+    kwp = 0.0
+    if pv:  # эффективная мощность нынешних панелей по факту выработки
+        den = sum(ODESA_KWP[m - 1] / MDAYS[m - 1] * v[3] * MDAYS[m - 1] for m, v in per.items() if v[1] > 0)
+        kwp = sum(v[1] * v[3] * MDAYS[m - 1] for m, v in per.items() if v[1] > 0) / den if den else 0
+    U, G, N = [], [], []
+    for m in range(1, 13):
+        d = MDAYS[m - 1]
+        if m in per:
+            u, g, b = per[m][0] * d, per[m][1] * d, per[m][2] * d
+            if pv and g <= 0:
+                g = kwp * ODESA_KWP[m - 1]
+        else:
+            u = avg_use * d
+            g = kwp * ODESA_KWP[m - 1] if pv else 0
+            b = max(0.0, u - 0.9 * g)
+        U.append(u)
+        G.append(g)
+        N.append(min(b, u))
+    return {"U": U, "G": G, "N": N, "kwp": kwp, "pv": pv, "known": len(per)}
+
+
+def panels_offer(api, sid, p, t):
+    """Совет по панелям с учётом всего года. None — не предлагать.
+    Добавка X кВт даёт по месяцам X × типичная выработка; в дело идёт не больше того, что объект в этот месяц берёт из сети.
+    Берём наибольшую добавку, у которой за год используется ≥70% энергии и это хотя бы 5% годового потребления."""
+    ym = year_model(api, sid, p, t)
+    if not ym:
+        return None
+    U, N, G = sum(ym["U"]), sum(ym["N"]), ym["G"]
+    if not U or N / U < 0.15:
+        return None
+    if ym["pv"] and ym["kwp"]:
+        steps = [ym["kwp"] * k for k in (0.25, 0.5, 0.75, 1, 1.5, 2, 3)]
+    else:
+        steps = [x for x in (1, 2, 3, 4, 5, 6, 8, 10, 12, 15, 20, 25, 30, 40, 50, 60, 80, 100)]
+    best = None
+    for add in steps:
+        extra = [add * ODESA_KWP[i] for i in range(12)]
+        useful = sum(min(extra[i], ym["N"][i]) for i in range(12))
+        util = useful / sum(extra)
+        if util >= 0.7 and useful >= 0.05 * U:
+            best = (add, useful, util)
+    if not best:
+        return None
+    add, useful, util = best
+    su = sum(ym["U"][m - 1] for m in SUMMER)
+    s_cov = (1 - sum(ym["N"][m - 1] for m in SUMMER) / su) * 100 if su else 0
+    money = f", ~{grn(useful * p['tariff'])} грн/год" if p.get("tariff") else ""
+    est = "" if ym["known"] >= 12 else f" (по {ym['known']} мес. данных, остальное — оценка)"
+    size = f"~{add:.0f} кВт" if add >= 1.5 else f"~{add:.1f} кВт"
+    rated = (p.get("rated") or 0) / 1000
+    if rated and ym["kwp"] + add > rated * 1.3:
+        inv = f"Панелей станет ~{ym['kwp'] + add:.0f} кВт при инверторе {rated:.0f} кВт — понадобится ещё инвертор"
+    else:
+        inv = "Проверить свободные входы инвертора"
+    if ym["pv"]:
+        head = f"ещё панели {size} (сейчас ~{ym['kwp']:.0f} кВт)"
+        summer = f"летом панели уже закрывают {s_cov:.0f}% потребления" + (" — больше добавлять невыгодно, летом уйдёт в излишек" if s_cov >= 85 else "")
+    else:
+        head = f"панели {size}"
+        summer = "панелей нет"
+    return (f"{head}: за год из сети ~{kwh(N)} кВт·ч ({N / U * 100:.0f}% потребления){est}; {summer}. "
+            f"Добавка даст ~{kwh(useful)} кВт·ч/год, в дело ~{util * 100:.0f}%{money}. " + inv)
 
 
 def sales_leads(api, st, t):
@@ -1947,15 +2058,13 @@ def sales_leads(api, st, t):
         # --- кому что предложить
         offers = []
         try:
-            d30 = pv_days(api, sid, 30)
-            use, buy = sum(x.get("use") or 0 for x in d30.values()), sum(x.get("buy") or 0 for x in d30.values())
+            po = panels_offer(api, sid, p, t)
         except CacheMiss:
             raise
         except Exception:
-            use = buy = 0
-        if use and buy / use > 0.6:
-            money = f", ~{grn(buy * p['tariff'])} грн" if p.get("tariff") else ""
-            offers.append(("ещё панели" if p.get("has_pv") else "панели") + f": из сети куплено {kwh(buy)} кВт·ч за 30 дней ({buy / use * 100:.0f}% потребления{money})")
+            po = None
+        if po:
+            offers.append(po)
         deep = [r for r in log30 if r.get("soc_end") is not None and min(r.get("soc_min", 100), r["soc_end"]) <= 20]
         cap, ukw = capacity(st, sid, p)[0], usual_kw(st, sid)
         longest = max((r["min"] for r in log30), default=0) / 60
@@ -1985,7 +2094,7 @@ def sales_menu(tg, st, api, t):
     if leads is None:
         tg.staff_msg("Не получилось посчитать — Deye не ответил. Попробуйте через пару минут.")
     elif not leads:
-        tg.staff_msg("💼 <b>Допродажи</b>: сейчас явных кандидатов нет.\n\nБот предлагает: панели — если из сети куплено больше 60% потребления за 30 дней; "
+        tg.staff_msg("💼 <b>Допродажи</b>: сейчас явных кандидатов нет.\n\nБот предлагает: панели — если с учётом всего года (а не только зимы) добавленные панели за год используются хотя бы на 70%; "
                      "больше АКБ — если она 2+ раза садилась до 20% или отключения длиннее полного заряда; генератор — если отключения длиннее заряда, а генератора нет; "
                      "инвертор мощнее — если нагрузка 2+ дня за неделю выше 90% номинала.")
     else:
@@ -2634,7 +2743,7 @@ def warm_cache(api, st, t):
         if not p.get("clients"):
             continue
         try:
-            pv_days(api, sid, 30)  # «Допродажи» в группе
+            year_months(api, sid, t)  # «Допродажи» в группе: панели по году
             if p.get("has_pv"):
                 pv_days(api, sid, 8)
                 pv_month(api, sid)
