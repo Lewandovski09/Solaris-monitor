@@ -121,6 +121,7 @@ class Telegram:
         self.kb_seen = None  # какие кнопки у какого клиента уже стоят (st["kb_sent"])
         self.mute = None  # чат, которому Vercel уже ответил мгновенно: сообщения не шлём, а запоминаем для сверки
         self.muted = []
+        self.staff_log = []  # что ушло в группу сотрудников за этот запуск - для Solaris CRM (crm_collect)
 
     def photo(self, chat, path, caption, markup=None):
         """Картинка с подписью. Если не получилось - обычный текст."""
@@ -175,6 +176,8 @@ class Telegram:
             except Exception:
                 self.last_id = None
             self.sent += 1 if r.ok else 0
+            if r.ok and str(chat) == str(self.staff):
+                self.staff_log.append(text)
             if r.status_code == 403 and str(chat) != str(self.staff):
                 self.blocked.add(str(chat))  # клиент заблокировал бота или удалил чат
             if not r.ok:
@@ -4896,6 +4899,60 @@ def peek(api, st):
     print("peek: станций", len(out["stations"]))
 
 
+CRM_EVERY_MIN = 50  # выгрузка для Solaris CRM - не чаще раза в 50 минут
+
+
+def crm_collect(st, tg):
+    """Всё, что бот написал в группу сотрудников, копится 30 дней для Solaris CRM (неисправности, допродажи, вопросы клиентов).
+    Только текст сообщения, без айди чатов. Уходит наружу лишь зашифрованным (crm_export)."""
+    if not tg.staff_log:
+        return
+    ev = st.setdefault("crm_ev", [])
+    t = now().isoformat()
+    for txt in tg.staff_log:
+        plain = re.sub(r"<[^>]+>", "", str(txt)).replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", '"').replace("&amp;", "&")
+        ev.append({"id": hashlib.sha1((t + plain).encode("utf-8")).hexdigest()[:12], "at": t, "text": plain[:1500]})
+    cut = (now() - timedelta(days=30)).isoformat()
+    st["crm_ev"] = [e for e in ev if e.get("at", "") >= cut][-400:]
+
+
+def crm_export(st, force=False):
+    """Выгрузка для Solaris CRM (с 10.12.2026, решение владельца): станции, их состояние, клиенты бота, сообщения группы,
+    вопросы клиентов. Шифруется открытым ключом crm_pub.pem (шаг GitHub Actions) и кладётся в ветку crm.
+    Прочитать может только задача Claude, у которой закрытый ключ."""
+    la = st.get("crm_at")
+    if not force and la and (now() - datetime.fromisoformat(la)).total_seconds() < CRM_EVERY_MIN * 60:
+        return
+    bot = (st.get("tg") or {}).get("bot") or ""
+    stations = []
+    for sid, p in st["stations"].items():
+        last = p.get("last") or {}
+        try:
+            cap, cap_how = capacity(st, sid, p)
+        except Exception:
+            cap, cap_how = None, ""
+        stations.append({
+            "sid": sid, "name": p.get("name"), "title": p.get("title") or "", "queue": p.get("queue"), "queue2": p.get("queue2"),
+            "clients": len(p.get("clients") or []), "client_names": [str(n) for n in (p.get("names") or {}).values()],
+            "offline": bool(p.get("offline")), "no_grid": bool(p.get("no_grid")),
+            "off_since": p.get("off_since") if p.get("no_grid") else None,
+            "soc": last.get("soc"), "load_kw": round(last["load"] / 1000, 1) if last.get("load") is not None else None,
+            "data_at": last.get("at"), "cap_kwh": round(cap, 1) if cap else None, "cap_how": cap_how,
+            "has_pv": bool(p.get("has_pv")), "kwp": p.get("kwp"), "rated_kw": round(p["rated"] / 1000, 1) if p.get("rated") else None,
+            "generator": gen_label_ru(p) if gen_ready(p) else "", "fw": p.get("fw"),
+            "link": f"https://t.me/{bot}?start={p['code']}" if bot and p.get("code") else "",
+            "outages_30d": len([r for r in st["log"] if r.get("sid") == sid and r.get("start", "") >= (now() - timedelta(days=30)).isoformat()]),
+        })
+    asks = []
+    for k, a in (st.get("ask") or {}).items():
+        objs = [str((p.get("title") or p.get("name") or "")) for sid, p in st["stations"].items() if a.get("chat") in (p.get("clients") or [])]
+        asks.append({"id": k, "who": re.sub(r"<[^>]+>", "", str(a.get("who") or "")), "at": a.get("at"), "answered": a.get("answered"), "objects": objs})
+    data = {"at": now().isoformat(), "bot": bot, "stations": stations, "events": st.get("crm_ev") or [], "questions": asks}
+    with open(STATE + ".crm", "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, default=str)
+    st["crm_at"] = now().isoformat()
+
+
 def probe(api):
     """Разведка: какие организации есть у аккаунта и сколько станций видно с каждым входом. В журнал - только числа."""
     api.login()
@@ -5119,11 +5176,14 @@ def main():
     blocked_clients(tg, st)
     if mode in ("check", "cmd"):
         safe(tg, st, "быстрые ответы", write_snapshot, st, dtek, api)
+    safe(tg, st, "выгрузка CRM", crm_collect, st, tg)
+    if mode in ("check", "cmd", "crm"):
+        safe(tg, st, "выгрузка CRM", crm_export, st, mode == "crm")
     # Память сохраняется в кэш каждый запуск, а в репозиторий - только когда изменилось важное
     # (клиенты, очереди, отключения, отправленные сообщения) или раз в 6 часов как резервная копия.
     def durable(x):
         x = json.loads(json.dumps(x, sort_keys=True, ensure_ascii=False))
-        for k in ("last_check", "last_check_at", "alerts_at", "committed_at", "dev_fail", "api_fail", "api_fail_since", "last_err", "err_sent", "hcache", "kb_sent"):
+        for k in ("last_check", "last_check_at", "alerts_at", "committed_at", "dev_fail", "api_fail", "api_fail_since", "last_err", "err_sent", "hcache", "kb_sent", "crm_at"):
             x.pop(k, None)
         x.get("tg", {}).pop("done", None)
         x.get("tg", {}).pop("offset", None)
