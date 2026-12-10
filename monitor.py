@@ -38,6 +38,7 @@ DTEK_URLS = [u.strip() for u in (os.environ.get("DTEK_URL") or "").split(",") if
 ]
 DTEK_MAX_AGE_H = 6  # источник, не обновлявшийся дольше, считается остановившимся
 OK_STATUS = ("NORMAL", "ONLINE", "1", "ALL_ONLINE")
+OFFLINE_NOTIFY_MIN = 60  # «станція не на зв'язку» - только если связи нет дольше часа (короткие пропадания молча)
 EMERGENCY = re.compile(r"екстрен|аварійн|экстрен|аварийн", re.I)
 EMERGENCY_NEG = re.compile(r"(уникн\w*|запобіг\w*|избежа\w*|без)\s+(\S+\s+){0,3}?(екстрен|аварійн|экстрен|аварийн)", re.I)
 
@@ -4431,7 +4432,18 @@ def check(api, tg, st, dtek):
                 gone = f"немає даних {age:.0f} хв" if age and age > stale else "логер не відповідає"
                 gone_ru = f"нет данных {age:.0f} мин" if age and age > stale else "логгер не отвечает"
                 if not p.get("offline"):
-                    p["off_cause"], p["offline_since"] = cause, t.isoformat()
+                    # Связь пропала только что: никому не пишем. Короткие пропадания (логгер
+                    # переподключился через пару минут) клиенту не нужны - ждём OFFLINE_NOTIFY_MIN.
+                    # отсчёт - от последних данных станции, а не от момента, когда мы заметили
+                    since = t - timedelta(minutes=age) if age and age > 0 else t
+                    p["off_cause"], p["offline_since"] = cause, since.isoformat()
+                    p.pop("off_told", None)
+                if not p.get("off_told") and p.get("offline_since") and \
+                        (t - datetime.fromisoformat(p["offline_since"])).total_seconds() >= OFFLINE_NOTIFY_MIN * 60:
+                    p["off_told"] = True
+                    cause = p.get("off_cause") or cause
+                    gone = f"немає даних {age:.0f} хв" if age and age > stale else "логер не відповідає"
+                    gone_ru = f"нет данных {age:.0f} мин" if age and age > stale else "логгер не отвечает"
                     if cause == "wifi":
                         was = ("перед цим на об'єкті не було світла, але заряд АКБ був достатній"
                                + (f" ({last:.0f}%)" if last is not None else "") if p.get("no_grid")
@@ -4459,7 +4471,7 @@ def check(api, tg, st, dtek):
                     p["off_staff"] = cause == "inverter"  # Wi-Fi и севший АКБ - только клиенту
                     if tg.quiet():
                         p["night_off"] = True  # ночью не будим: если к 7:00 связь не вернётся, скажем в утренней сводке
-                elif not p.get("off_staff") and p.get("offline_since") and \
+                elif p.get("off_told") and not p.get("off_staff") and p.get("offline_since") and \
                         (t - datetime.fromisoformat(p["offline_since"])).total_seconds() > 24 * 3600:
                     p["off_staff"] = True
                     tg.staff_msg(f"🔴 <b>{title}</b>: станция не на связи уже больше суток. " + ("Перед этим сел АКБ, и станция сама не включилась." if p.get("off_cause") == "battery" else "Сначала это было похоже на интернет / Wi-Fi, но клиент, видимо, не починил.") + " Стоит позвонить."
@@ -4467,11 +4479,12 @@ def check(api, tg, st, dtek):
                                   + (f", последний известный заряд АКБ {p['last_soc']:.0f}%" if p.get("last_soc") is not None else "")
                                   + (", сети в тот момент не было." if p.get("no_grid") else ", сеть в тот момент была."))
             if p.get("offline") and not offline:
-                if not p.pop("night_off", None):
+                # «знову на зв'язку» - только если перед этим писали «не на зв'язку»
+                if not p.pop("night_off", None) and p.get("off_told"):
                     tg.clients(chat, f"🟢 <b>{title}</b>: станція знову на зв'язку.")
                 if p.get("off_staff"):
                     tg.staff_msg(f"🟢 <b>{title}</b>: снова на связи.")
-                for k in ("off_cause", "offline_since", "off_staff"):
+                for k in ("off_cause", "offline_since", "off_staff", "off_told"):
                     p.pop(k, None)
             p["offline"] = offline
             if offline:
