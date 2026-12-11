@@ -104,6 +104,12 @@ jobs:
             git push -q -f origin "$commit:refs/heads/snapshot" || echo "snapshot не записался"
           fi
 
+      - name: Отправить данные в Solaris CRM (если задан секрет CRM_SYNC_KEY)
+        if: always()
+        env:
+          CRM_SYNC_KEY: ${{ secrets.CRM_SYNC_KEY }}
+        run: python3 scripts/crm_push.py "$STATE_FILE.crm"
+
       - name: Выгрузка для Solaris CRM (ветка crm, зашифрована ключом crm_pub.pem)
         if: always()
         run: |
