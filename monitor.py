@@ -89,6 +89,55 @@ def esc(s):
     return str(s).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
+TAG_RX = re.compile(r"<(/?)([a-zA-Z]+)[^>]*>")
+
+
+def split_html(text, n=4000):
+    """Длинный HTML для Telegram - на части не длиннее n, по строкам. Теги не рвутся: открытые в конце части
+    закрываются и открываются снова в следующей; отрезанный тег или &amp;-сущность в конце не остаются
+    (иначе Telegram отклоняет всё сообщение: «can't parse entities»)."""
+    text = str(text)
+    if len(text) <= n:
+        return [text]
+    out, rest, carry = [], text, ""
+    while rest:
+        rest = carry + rest
+        if len(rest) <= n:
+            out.append(rest)
+            break
+        lim = n - 60  # место под закрывающие теги
+        cut = rest.rfind("\n", 0, lim)
+        if cut < lim // 2:
+            cut = rest.rfind(" ", 0, lim)
+        if cut < lim // 2:
+            cut = lim
+        part = rest[:cut]
+        lt, amp = part.rfind("<"), part.rfind("&")
+        if lt > part.rfind(">"):  # оборванный тег
+            part = part[:lt]
+        if amp > part.rfind(";"):  # оборванная сущность
+            part = part[:amp]
+        stack = []
+        for m in TAG_RX.finditer(part):
+            if m.group(1):
+                if stack and stack[-1][0] == m.group(2).lower():
+                    stack.pop()
+            else:
+                stack.append((m.group(2).lower(), m.group(0)))
+        out.append(part + "".join(f"</{t}>" for t, _ in reversed(stack)))
+        carry = "".join(o for _, o in stack)
+        rest = rest[len(part):].lstrip("\n")
+        if not rest.strip():
+            break
+    return out
+
+
+def cut_html(text, n=4000):
+    """Одна часть HTML не длиннее n (для мест, где можно отправить только одно сообщение)."""
+    parts = split_html(text, n - 2)
+    return parts[0] + ("…" if len(parts) > 1 else "")
+
+
 # ---------------------------------------------------------------- состояние
 def load_state():
     st = {}
@@ -130,6 +179,9 @@ class Telegram:
         self.mute = None  # чат, которому Vercel уже ответил мгновенно: сообщения не шлём, а запоминаем для сверки
         self.muted = []
         self.staff_log = []  # что ушло в группу сотрудников за этот запуск - для Solaris CRM (crm_collect)
+        self.outbox = None  # st["outbox"]: сообщения, которые не ушли из-за сбоя сети / лимита Telegram, - повтор в следующих запусках
+        self.replaying = False
+        self.temp_fail = False
 
     def photo(self, chat, path, caption, markup=None):
         """Картинка с подписью. Если не получилось - обычный текст."""
@@ -157,20 +209,32 @@ class Telegram:
         except Exception:
             return {}
 
-    def send(self, chat, text, markup=None):
+    def send(self, chat, text, markup=None, silent=False):
+        """Отправить сообщение. Длинный текст уходит несколькими сообщениями (кнопки - у последнего).
+        silent - без звука (ночью). Сбой сети / лимит Telegram - сообщение ставится в очередь повтора."""
         if not self.token or not chat:
             return False
+        if markup is KEYBOARD and self.kb_fn:
+            markup = self.kb_fn(chat)
+            if self.kb_seen is not None:
+                self.kb_seen[str(chat)] = hashlib.sha1(json.dumps(markup, sort_keys=True).encode()).hexdigest()[:10]
+        if self.mute is not None and str(chat) == str(self.mute):
+            self.muted.append((text, markup))
+            return True
+        parts = split_html(text, 4000)
+        ok = True
+        for i, part in enumerate(parts):
+            ok = self._send1(chat, part, markup if i == len(parts) - 1 else None, silent) and ok
+        return ok
+
+    def _send1(self, chat, text, markup, silent):
+        body = {"chat_id": chat, "text": text, "parse_mode": "HTML", "disable_web_page_preview": True}
+        if markup:
+            body["reply_markup"] = markup
+        if silent:
+            body["disable_notification"] = True
+        r = None
         try:
-            if markup is KEYBOARD and self.kb_fn:
-                markup = self.kb_fn(chat)
-                if self.kb_seen is not None:
-                    self.kb_seen[str(chat)] = hashlib.sha1(json.dumps(markup, sort_keys=True).encode()).hexdigest()[:10]
-            if self.mute is not None and str(chat) == str(self.mute):
-                self.muted.append((text, markup))
-                return True
-            body = {"chat_id": chat, "text": text[:4000], "parse_mode": "HTML", "disable_web_page_preview": True}
-            if markup:
-                body["reply_markup"] = markup
             r = requests.post(f"https://api.telegram.org/bot{self.token}/sendMessage", json=body, timeout=20)
             if r.status_code == 429 or r.status_code >= 500:  # Telegram просит подождать или сбоит - одна повторная попытка
                 try:
@@ -179,21 +243,50 @@ class Telegram:
                     wait = 2
                 time.sleep(min(max(wait, 1), 10))
                 r = requests.post(f"https://api.telegram.org/bot{self.token}/sendMessage", json=body, timeout=20)
-            try:
-                self.last_id = r.json().get("result", {}).get("message_id")
-            except Exception:
-                self.last_id = None
-            self.sent += 1 if r.ok else 0
-            if r.ok and str(chat) == str(self.staff):
-                self.staff_log.append(text)
-            if r.status_code == 403 and str(chat) != str(self.staff):
-                self.blocked.add(str(chat))  # клиент заблокировал бота или удалил чат
-            if not r.ok:
-                print("Telegram: сообщение не ушло, код", r.status_code)
-            return r.ok
         except Exception:
             print("Telegram: ошибка сети")
+        self.temp_fail = r is None or r.status_code == 429 or r.status_code >= 500
+        if self.temp_fail:
+            # временный сбой: не теряем сообщение, повторим в следующий запуск (до 3 часов)
+            if self.outbox is not None and not self.replaying:
+                self.outbox.append({"c": str(chat), "t": text, "m": markup, "s": bool(silent), "at": now().isoformat(), "n": 0})
+            self.last_id = None
             return False
+        try:
+            self.last_id = r.json().get("result", {}).get("message_id")
+        except Exception:
+            self.last_id = None
+        self.sent += 1 if r.ok else 0
+        if r.ok and str(chat) == str(self.staff):
+            self.staff_log.append(text)
+        if r.status_code == 403 and str(chat) != str(self.staff):
+            self.blocked.add(str(chat))  # клиент заблокировал бота или удалил чат
+        if not r.ok:
+            print("Telegram: сообщение не ушло, код", r.status_code)
+        return r.ok
+
+    def flush(self):
+        """Повторить сообщения, не ушедшие в прошлых запусках. Старше 3 часов или после 8 попыток - выбрасываем."""
+        if not self.outbox:
+            return
+        keep, self.replaying = [], True
+        try:
+            for x in list(self.outbox):
+                try:
+                    age = (now() - datetime.fromisoformat(x["at"])).total_seconds()
+                except Exception:
+                    age = 1e9
+                if age > 3 * 3600 or x.get("n", 0) >= 8:
+                    print("Telegram: сообщение из очереди повтора устарело")
+                    continue
+                if self._send1(x["c"], x["t"], x.get("m"), x.get("s")):
+                    continue
+                if self.temp_fail:
+                    x["n"] = x.get("n", 0) + 1
+                    keep.append(x)  # снова временный сбой - ещё попробуем
+        finally:
+            self.replaying = False
+        self.outbox[:] = keep
 
     def staff_msg(self, text):
         return self.send(self.staff, text)
@@ -203,13 +296,18 @@ class Telegram:
         h = now().hour
         return h >= 23 or h < 7
 
-    def clients(self, chats, text, urgent=False, markup=None):
-        """Клиентам. Ночью уходит только срочное (свет отключили / включили), остальное - в утренней сводке."""
+    def clients(self, chats, text, urgent=False, markup=None, night="drop"):
+        """Клиентам. Ночью (23-07) со звуком уходит только срочное (свет отключили / включили, АКБ садится).
+        Остальное ночью: night="drop" - не отправляется (повторится в утренней сводке, вызывающий узнаёт по False),
+        night="silent" - отправляется без звука: графики, экстренные ДТЭК, напоминания, «знову на зв'язку» не теряются."""
+        silent = False
         if not urgent and self.quiet():
-            return False
+            if night != "silent":
+                return False
+            silent = True
         for chat in dict.fromkeys(str(c) for c in (chats or []) if c):
             if chat != str(self.staff):
-                self.send(chat, text, markup)
+                self.send(chat, text, markup, silent=silent)
         return True
 
     def both(self, chats, text):
@@ -2751,9 +2849,9 @@ class SimTG:
         self.sent, self.last_id, self.blocked, self.mute, self.muted, self.kb_seen = 0, None, set(), None, [], None
         self.kb_fn = lambda c: kb_for(st, c)
 
-    def send(self, chat, text, markup=None):
+    def send(self, chat, text, markup=None, silent=False):
         if str(chat) == self.chat:
-            self.out.append([text[:4000], self.kb_fn(chat) if markup is KEYBOARD else markup])
+            self.out.append([cut_html(text, 4000), self.kb_fn(chat) if markup is KEYBOARD else markup])
         return True
 
     def photo(self, chat, path, caption, markup=None):
@@ -2762,7 +2860,7 @@ class SimTG:
     def staff_msg(self, text):
         return self.send(self.staff, text)
 
-    def clients(self, chats, text, urgent=False, markup=None):
+    def clients(self, chats, text, urgent=False, markup=None, night="drop"):
         for c in chats or []:
             self.send(c, text, markup)
         return True
@@ -3143,17 +3241,20 @@ def staff_answer(tg, st, m):
     rp = {"message_id": a["mid"], "allow_sending_without_reply": True} if a.get("mid") else None
     text = (m.get("text") or "").strip()
     if text:
-        body = {"chat_id": client, "text": f"💬 <b>Відповідь технічного менеджера Solaris</b>\n\n{esc(text)}"[:4000], "parse_mode": "HTML",
+        # длину режем у обычного текста, до экранирования: иначе обрезанное «&amp;» ломает всё сообщение
+        body = {"chat_id": client, "text": f"💬 <b>Відповідь технічного менеджера Solaris</b>\n\n{esc(text[:3500])}", "parse_mode": "HTML",
                 "disable_web_page_preview": True}
         if rp:
             body["reply_parameters"] = rp
-        ok = (tg.call("sendMessage", **body) or {}).get("ok")
+        res = tg.call("sendMessage", **body) or {}
+        ok = res.get("ok")
     else:
         tg.send(client, "💬 <b>Відповідь технічного менеджера Solaris</b>")
         body = {"chat_id": client, "from_chat_id": tg.staff, "message_id": m.get("message_id")}
         if rp:
             body["reply_parameters"] = rp
-        ok = (tg.call("copyMessage", **body) or {}).get("ok")
+        res = tg.call("copyMessage", **body) or {}
+        ok = res.get("ok")
     if ok:
         tg.sent += 1
         r = tg.call("setMessageReaction", chat_id=tg.staff, message_id=m.get("message_id"),
@@ -3161,8 +3262,11 @@ def staff_answer(tg, st, m):
         if not (r or {}).get("ok"):
             tg.staff_msg(f"✅ Ответ отправлен клиенту {a.get('who', '')}.")
         a["answered"] = now().isoformat()
-    else:
+    elif res.get("error_code") == 403:
         tg.staff_msg(f"❌ Ответ не дошёл до клиента {a.get('who', '')}: он заблокировал бота или удалил чат.")
+    else:
+        tg.staff_msg(f"❌ Ответ не дошёл до клиента {a.get('who', '')}: Telegram не принял сообщение"
+                     + (f" ({esc(str(res.get('description') or '')[:150])})" if res.get("description") else " (нет связи с Telegram)") + ". Попробуйте ещё раз.")
     return True
 
 
@@ -4488,7 +4592,7 @@ def check(api, tg, st, dtek):
             if p.get("offline") and not offline:
                 # «знову на зв'язку» - только если перед этим писали «не на зв'язку»
                 if not p.pop("night_off", None) and p.get("off_told"):
-                    tg.clients(chat, f"🟢 <b>{title}</b>: станція знову на зв'язку.")
+                    tg.clients(chat, f"🟢 <b>{title}</b>: станція знову на зв'язку.", night="silent")
                 if p.get("off_staff"):
                     tg.staff_msg(f"🟢 <b>{title}</b>: снова на связи.")
                 for k in ("off_cause", "offline_since", "off_staff", "off_told"):
@@ -4655,10 +4759,15 @@ def check(api, tg, st, dtek):
             cap_warn(tg, st, sid, p, t)
             queue_review(tg, st, sid, p, t)
 
+            # АКБ садится, а света нет - срочное: уходит и ночью (раньше ночью терялось и больше не повторялось).
+            # Повторно - только если заряд поднимался хотя бы на 5% выше порога или свет давали: 39→40→39 не дёргает клиента.
             low = soc is not None and soc < low_soc
-            if low and not p.get("low_soc") and p.get("no_grid") and not p.get("on_since"):
-                tg.clients(chat, f"🔋 <b>{title}</b>: заряд АКБ {soc:.0f}%, світла досі немає.\nВарто вимкнути потужні прилади (бойлер, кондиціонер, плиту), щоб вистачило довше.")
-            p["low_soc"] = bool(low)
+            if low and p.get("no_grid") and not p.get("on_since"):
+                if not p.get("low_soc"):
+                    tg.clients(chat, f"🔋 <b>{title}</b>: заряд АКБ {soc:.0f}%, світла досі немає.\nВарто вимкнути потужні прилади (бойлер, кондиціонер, плиту), щоб вистачило довше.", urgent=True)
+                p["low_soc"] = True
+            elif not p.get("no_grid") or (soc is not None and soc >= low_soc + 5):
+                p["low_soc"] = False
 
             # ---- дальше только то, что нужно сотрудникам: неисправности и рекомендации
             problems(tg, st, p, title, dev, soc, load, low_soc, t, no_grid)
@@ -4719,9 +4828,9 @@ def dtek_alerts(tg, st, dtek):
         if D.get("att_hash") is not None or emerg:
             if emerg:
                 msg = "🚨 <b>ДТЕК Одеса: екстрені / аварійні відключення</b>\nГрафіки зараз можуть не діяти, світло можуть вимкнути без попередження.\n\n" + esc(att[:700])
-                tg.clients(all_chats, msg)
+                tg.clients(all_chats, msg, night="silent")
             elif D.get("emerg"):
-                tg.clients(all_chats, "✅ <b>ДТЕК Одеса</b>: повідомлення про екстрені відключення знято. Графіки знову діють.")
+                tg.clients(all_chats, "✅ <b>ДТЕК Одеса</b>: повідомлення про екстрені відключення знято. Графіки знову діють.", night="silent")
         D["att_hash"], D["emerg"] = h, emerg
 
     # 2. графики по очередям: новый / изменился
@@ -4747,7 +4856,7 @@ def dtek_alerts(tg, st, dtek):
             qn = q.replace("GPV", "")
             body = f"черга {qn}, {label} ({day[8:]}.{day[5:7]}):\n{fmt_intervals(sl)}"
             for n, chats in people:
-                tg.clients(chats, f"🗓 <b>{esc(n)}</b>: {head} відключень ДТЕК, {body}")
+                tg.clients(chats, f"🗓 <b>{esc(n)}</b>: {head} відключень ДТЕК, {body}", night="silent")
     # 2б. объекты с двумя линиями: обе линии одним сообщением и (для АВР) когда реально не будет света
     for sid, p, title, q1, q2, chats in two:
         mode = p.get("lines_mode") or "auto"
@@ -4776,7 +4885,7 @@ def dtek_alerts(tg, st, dtek):
                 txt += f"\n<b>На об'єкті</b> (світла немає, лише коли немає обох ліній): {fmt(dd.get(ek))}"
             elif mode in ("q1", "q2"):
                 txt += f"\nОб'єкт живиться від лінії {mode[1]} — для нього діє її графік."
-            tg.clients(chats, txt)
+            tg.clients(chats, txt, night="silent")
     for k in [k for k in seen if k.split("|")[0] < today]:
         seen.pop(k)
     for k in [k for k in D.get("pend", {}) if k.split("|")[0] < today]:
@@ -4796,7 +4905,7 @@ def dtek_alerts(tg, st, dtek):
                 warned[key] = 1
                 for n, chat in people:
                     txt = f"⏰ <b>{esc(n)}</b>: за графіком ДТЕК світло вимкнуть о {slot_time(a)} (через ~{left:.0f} хв), до {slot_time(b)}."
-                    tg.clients(chat, txt)
+                    tg.clients(chat, txt, night="silent")
     # 3б. две линии: напоминаем по реальному графику объекта (АВР - когда нет обеих линий; линия 1/2 - по ней;
     # схема ещё не определена - когда пропадает любая из линий)
     for sid, p, title, q1, q2, chats in two:
@@ -4809,7 +4918,7 @@ def dtek_alerts(tg, st, dtek):
             if 0 < left <= 35 and key not in warned:
                 warned[key] = 1
                 note = {"ats": " (обидві лінії)", "auto": " (одна з ліній)"}.get(mode, "")
-                tg.clients(chats, f"⏰ <b>{esc(title)}</b>: за графіком ДТЕК світло вимкнуть{note} о {slot_time(a)} (через ~{left:.0f} хв), до {slot_time(b)}.")
+                tg.clients(chats, f"⏰ <b>{esc(title)}</b>: за графіком ДТЕК світло вимкнуть{note} о {slot_time(a)} (через ~{left:.0f} хв), до {slot_time(b)}.", night="silent")
     for k in [k for k in warned if k.split("|")[0] < today]:
         warned.pop(k)
     D["started"] = True
@@ -5108,9 +5217,12 @@ def main():
         sys.exit(1)
     st = load_state()
     st_ref[0] = st
+    tg.outbox = st.setdefault("outbox", [])
     tg.kb_fn = lambda chat: kb_for(st, chat)
     tg.kb_seen = st.setdefault("kb_sent", {})
     before = json.dumps(st, sort_keys=True, ensure_ascii=False)
+    if mode not in ("test", "peek", "probe"):
+        tg.flush()  # сообщения, не ушедшие в прошлый раз из-за сбоя сети / лимита Telegram
     if mode == "test":
         ok = tg.staff_msg("✅ Монитор Solaris подключён. Сюда будут приходить уведомления о станциях и графиках ДТЭК.")
         print("Тест:", "ушло" if ok else "НЕ ушло — проверьте TELEGRAM_TOKEN и TELEGRAM_CHAT_ID")
