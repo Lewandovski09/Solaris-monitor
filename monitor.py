@@ -2870,9 +2870,10 @@ class SimAPI:
     """Deye для репетиции: только кэш истории. Чего нет в кэше - ответ не готовим заранее."""
     def __init__(self, st):
         self.token = "sim"
+        self.from_cache = False
         self.history = cached_history(st, None)
 
-    def login(self):
+    def login(self, fresh=False):
         pass
 
     def latest(self, sid):
