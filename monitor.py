@@ -343,8 +343,19 @@ class Deye:
         self.base = BASE.get(env("DEYE_DATA_CENTER", "EU").upper(), BASE["EU"])
         self.token = None
         self.units = {}  # единицы измерения полей device/latest: {sn: {поле: единица}}
+        self.cache = None  # st["deye_tok"]: токен живёт неделями - не входим в Deye заново каждые 2-5 минут
+        self.from_cache = False
 
     def _post(self, path, body, auth=True, query=""):
+        try:
+            return self._post1(path, body, auth, query)
+        except Exception:
+            if not (auth and self.from_cache):
+                raise
+            self.login(fresh=True)  # сохранённый токен истёк или отозван: один раз входим заново и повторяем
+            return self._post1(path, body, auth, query)
+
+    def _post1(self, path, body, auth=True, query=""):
         headers = {"Content-Type": "application/json"}
         if auth:
             headers["Authorization"] = "bearer " + self.token
@@ -356,7 +367,12 @@ class Deye:
         time.sleep(0.3)
         return data
 
-    def login(self):
+    def login(self, fresh=False):
+        c = self.cache
+        if not fresh and c is not None and c.get("t") and c.get("exp", "") > now().isoformat():
+            self.token, self.from_cache = c["t"], True
+            return
+        self.from_cache = False
         pw = hashlib.sha256(env("DEYE_PASSWORD").encode("utf-8")).hexdigest()
         body = {"appSecret": env("DEYE_APP_SECRET"), "email": env("DEYE_EMAIL"), "password": pw}
         if env("DEYE_COMPANY_ID"):
@@ -365,6 +381,10 @@ class Deye:
         self.token = d.get("accessToken") or (d.get("data") or {}).get("accessToken")
         if not self.token:
             raise RuntimeError("токен не получен")
+        if c is not None:
+            life = num(d.get("expiresIn") or (d.get("data") or {}).get("expiresIn")) or 86400
+            c["t"] = self.token
+            c["exp"] = (now() + timedelta(seconds=min(max(life - 86400, 3600), 14 * 86400))).isoformat()
 
     def _pages(self, path, extra=None):
         out, page = [], 1
@@ -3026,6 +3046,9 @@ def write_snapshot(st, dtek, api=None):
             f.write(iv + "\n" + r.stdout.decode() + "\n")
 
 
+INBOX_BAD = [0]  # сколько файлов inbox не расшифровалось в этом запуске
+
+
 def read_inbox():
     """Команды, которые приёмник (Vercel) положил в папку inbox зашифрованными."""
     out, key = [], env("INBOX_KEY")
@@ -3037,7 +3060,10 @@ def read_inbox():
                                input=body.replace("\n", "").encode(), capture_output=True, timeout=20)
             if r.returncode == 0:
                 out.append(json.loads(r.stdout.decode("utf-8")))
+            else:
+                INBOX_BAD[0] += 1
         except Exception:
+            INBOX_BAD[0] += 1
             print("inbox: файл не прочитан")
         os.remove(path)
         with open(STATE + ".inbox", "a", encoding="utf-8") as f:  # список обработанных - для шага сохранения
@@ -3053,6 +3079,11 @@ def commands(tg, st, dtek=None, api=None):
     ups = read_inbox() if env("INBOX_KEY") else []
     if ups:
         open(STATE + ".changed", "w").close()
+    if INBOX_BAD[0] and st.get("inbox_bad_day") != now().strftime("%Y-%m-%d"):
+        # раньше такие команды молча удалялись: при разных INBOX_KEY в Vercel и GitHub бот «не отвечал» без объяснений
+        st["inbox_bad_day"] = now().strftime("%Y-%m-%d")
+        tg.staff_msg(f"⚠️ {INBOX_BAD[0]} сообщений боту не расшифровались и пропущены. Почти всегда это значит, что секрет INBOX_KEY "
+                     "в Vercel (проект solaris-webhook) и в GitHub (Secrets) разный. Сделайте их одинаковыми и нажмите Redeploy в Vercel.")
     try:
         if not T.get("webhook"):
             ups += tg.api("getUpdates", offset=T.get("offset", 0), timeout=0,
@@ -4435,8 +4466,14 @@ def check(api, tg, st, dtek):
     last_al = st.get("alerts_at")
     do_alerts = not last_al or (t - datetime.fromisoformat(last_al)).total_seconds() > 170
     try:
-        api.login()
-        stations = api.stations_with_devices()
+        try:
+            api.login()
+            stations = api.stations_with_devices()
+        except Exception:
+            if not api.from_cache:
+                raise
+            api.login(fresh=True)  # сохранённый токен мог истечь или быть отозван - входим заново
+            stations = api.stations_with_devices()
         if st.get("api_fail", 0) >= 3:
             tg.staff_msg(f"✅ <b>Deye Cloud снова отвечает</b> (не отвечал {st['api_fail']} проверок подряд"
                          + (f", с {since_hm(datetime.fromisoformat(st['api_fail_since']))}" if st.get("api_fail_since") else "") + ").")
@@ -5050,6 +5087,10 @@ def report(api, tg, st):
     return n
 
 
+# в отчёт peek не попадает ничего, что указывает на клиента: чаты, имена, ссылки-приглашения и настройки по чатам
+PEEK_HIDE = ("clients", "names", "joins", "pending", "code", "nosched", "off_snap", "pvrep", "nopvweek")
+
+
 def peek(api, st):
     """Отчёт для Claude (с разрешения владельца, 24.11.2026): что бот видит в Deye и его память по станциям.
     Без чатов и имён клиентов. Шифруется открытым ключом claude_pub.pem (шаг GitHub Actions) -
@@ -5096,7 +5137,7 @@ def peek(api, st):
         out["stations"].append({"sid": sid, "name": p.get("name"), "inverters": dev, "latest": lt, "history": hist,
                                 "devices": s.get("deviceListItems"), "other_latest": odev, "alerts": al,
                                 "units": {sn: api.units.get(sn) for sn in sns},
-                                "memory": {k: v for k, v in p.items() if k not in ("clients", "names", "joins", "pending", "code", "nosched", "off_snap")},
+                                "memory": {k: v for k, v in p.items() if k not in PEEK_HIDE},
                                 "log": [x for x in st["log"] if x.get("sid") == sid][-10:]})
     chats = sorted({str(c) for p in st["stations"].values() for c in p.get("clients") or []})
     out["keyboards"] = [[[b["text"] for b in row] for row in kb_for(st, c)["keyboard"]] for c in chats]  # без айди чатов
@@ -5322,6 +5363,7 @@ def main():
                          "но «по графику / вне графика» и напоминания сейчас не работают. Источник графиков — сторонний проект "
                          "outage-data-ua (uapowerguardkit и копия osinniy); бот напишет, когда графики вернутся.")
     api = Deye()
+    api.cache = st.setdefault("deye_tok", {})
     api.history = cached_history(st, api.history)  # история Deye с кэшем на 20 минут
     if mode == "cmd":
         safe(tg, st, "команды", commands, tg, st, dtek, api)
