@@ -3,7 +3,6 @@ name: monitor
 on:
   schedule:
     - cron: "3-59/5 * * * *"   # проверка каждые 5 минут (GitHub иногда задерживает на 5-15 минут)
-    - cron: "17 7 1 * *"       # отчёт за прошлый месяц: 1-го числа, ~09:17 по Киеву
   workflow_dispatch:
     inputs:
       mode:
@@ -99,8 +98,9 @@ jobs:
       - name: Запуск
         run: |
           pip install -q requests
+          # отчёт за месяц 1-го числа отправляет обычная проверка (staff_daily); отдельного расписания нет,
+          # иначе клиенты получали его дважды
           MODE="${{ github.event.inputs.mode }}"
-          if [ "${{ github.event.schedule }}" = "17 7 1 * *" ]; then MODE=report; fi
           python monitor.py "${MODE:-check}"
 
       - name: Зашифровать память

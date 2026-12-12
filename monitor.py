@@ -13,7 +13,7 @@ station/listWithDevice, device/latest. Никаких настроек инве�
 Все пароли и токены берутся из переменных окружения (GitHub Secrets).
 В журнал GitHub программа не пишет ни названий станций, ни адресов, ни данных.
 """
-import glob, hashlib, json, os, re, secrets, subprocess, sys, time
+import glob, hashlib, html, json, os, re, secrets, subprocess, sys, time
 from datetime import datetime, timedelta, timezone
 
 import requests
@@ -129,6 +129,23 @@ def split_html(text, n=4000):
         rest = rest[len(part):].lstrip("\n")
         if not rest.strip():
             break
+    return out
+
+
+def soc_low(r):
+    """Самый низкий заряд за отключение из записи журнала (soc_min может быть None)."""
+    v = [x for x in (r.get("soc_min"), r.get("soc_end")) if x is not None]
+    return min(v) if v else None
+
+
+def names_of(p, n=120):
+    """Имена клиентов станции для сообщений сотрудникам. Имена хранятся уже экранированными - повторно не экранируем."""
+    out = ""
+    for x in (p.get("names") or {}).values():
+        add = (", " if out else "") + str(x)
+        if len(out) + len(add) > n:
+            break
+        out += add
     return out
 
 
@@ -1855,7 +1872,7 @@ def save_calc(api, st, sid, per, prices=None):
     tf, gp = prices or (p["tariff"], p.get("gen_price", GEN_PRICE))
     lines = [f"💰 <b>{title}</b> — економія і витрати {SAVE_PER[per]}"]
     a, b = period_range(per, t)
-    rows = None
+    rows, gen_sub = None, 0.0
     try:
         if api and not api.token:
             api.login()
@@ -1871,9 +1888,9 @@ def save_calc(api, st, sid, per, prices=None):
                 args = (4, "2015", str(t.year))
             rows = [hrow(r) for r in api.history(int(sid), args[0], args[1], args[2])]
             pref = {"m": t.strftime("%Y-%m"), "pm": (t.replace(day=1) - timedelta(days=1)).strftime("%Y-%m"), "y": str(t.year)}.get(per, "")
-            g = port_gen(sid, pref)
-            if rows and g:  # генератор на порту GEN Deye пишет в «выработку»
-                rows[0]["gen"] = max(0.0, rows[0]["gen"] - g)
+            # генератор на порту GEN Deye пишет в «выработку»: вычитаем из суммы за период (не из первой строки:
+            # за год / всё время строк несколько, и вычет из одной, ограниченный нулём, оставлял генератор в выработке)
+            gen_sub = port_gen(sid, pref) or 0.0
     except CacheMiss:
         raise
     except Exception:
@@ -1885,7 +1902,7 @@ def save_calc(api, st, sid, per, prices=None):
         if rows is None:
             lines.append("☀️ Панелі: Deye Cloud зараз не віддав дані, спробуйте за кілька хвилин.")
         else:
-            gen = sum(r["gen"] for r in rows)
+            gen = max(0.0, sum(r["gen"] for r in rows) - gen_sub)
             feed = sum(r["feed"] for r in rows)
             used = max(0.0, gen - feed)
             save += used * tf
@@ -2055,7 +2072,7 @@ def staff_weekly(api, tg, st, t):
         if log7:
             mins = sum(r["min"] for r in log7)
             unpl = len([r for r in log7 if r.get("planned") is False])
-            low = min((r.get("soc_min", r.get("soc_end")) for r in log7 if r.get("soc_end") is not None), default=None)
+            low = min((soc_low(r) for r in log7 if soc_low(r) is not None), default=None)
             line += f"отключений {len(log7)}, без света {dur_ru(mins)}" + (f" (вне графика {unpl})" if unpl else "") + (f", АКБ до {low:.0f}%" if low is not None else "")
         else:
             line += "отключений не было"
@@ -2203,7 +2220,7 @@ def sales_leads(api, st, t):
             po = None
         if po:
             offers.append(po)
-        deep = [r for r in log30 if r.get("soc_end") is not None and min(r.get("soc_min", 100), r["soc_end"]) <= 20]
+        deep = [r for r in log30 if soc_low(r) is not None and soc_low(r) <= 20]
         cap, ukw = capacity(st, sid, p)[0], usual_kw(st, sid)
         longest = max((r["min"] for r in log30), default=0) / 60
         full_h = 0.85 * cap / ukw if cap and ukw else None
@@ -2217,7 +2234,7 @@ def sales_leads(api, st, t):
         if len(ovl) >= 2 and p.get("rated"):
             offers.append(f"инвертор мощнее: {len(ovl)} дн. за неделю нагрузка выше 90% номинала ({p['rated'] / 1000:.0f} кВт)")
         if offers:
-            who = ", ".join(esc(n) for n in (p.get("names") or {}).values())[:120]
+            who = names_of(p, 120)
             leads.append(f"<b>{name}</b>" + (f" ({who})" if who else "") + ":\n• " + "\n• ".join(offers))
     return leads
 
@@ -2243,7 +2260,7 @@ def good_moment(tg, p, mins, low, t):
     """Объект без проблем пережил долгое отключение - хороший момент попросить рекомендацию. Сообщение в группу."""
     if mins < 360 or low is None or low < 20 or not p.get("clients") or not once_days(p, "good_moment", t, 30):
         return
-    who = ", ".join(esc(n) for n in (p.get("names") or {}).values())[:150]
+    who = names_of(p, 150)
     tg.staff_msg(f"👍 <b>{esc(p.get('name'))}</b> отработала {dur_ru(mins)} без света, АКБ не опускалась ниже {low:.0f}%.\n"
                  "Хороший момент позвонить клиенту" + (f" ({who})" if who else "") + ": спросить, всё ли устраивает, и попросить порекомендовать Solaris знакомым или оставить отзыв.")
 
@@ -2259,7 +2276,7 @@ def month_social(api, tg, st, t):
     hours = sum(r["min"] for r in log) / 60
     longest = max(r["min"] for r in log) / 60
     objs = len({r["sid"] for r in log})
-    ok = all((r.get("soc_end") or 100) > 10 for r in log)
+    ok = all(soc_low(r) is not None and soc_low(r) > 10 for r in log) and not any(r.get("dead") for r in log)
     gen = 0.0
     for sid, p in st["stations"].items():
         if p.get("has_pv"):
@@ -3166,20 +3183,23 @@ def handle_message(tg, st, chat, text, who, dtek=None, api=None, msg=None):
             tg.send(chat, pv_reply(st, chat, api), KEYBOARD)
         elif not text.startswith("/") and is_client and is_question(st, chat, text):
             ask_forward(tg, st, chat, msg, text, who)  # вопрос клиента - в группу, ответ сотрудника вернётся клиенту
-        elif cmd == "/queue" or not text.startswith("/") or not is_client:
-            client_queue(tg, st, chat, arg if cmd == "/queue" else text, who)
-        elif cmd == "/stop":
+        elif cmd == "/stop":  # раньше /stop от ещё не подключившегося уходил в разбор очереди и снова спрашивал её
             n = 0
+            was_pending = any(chat in (p.get("pending") or {}) for p in st["stations"].values())
             for p in st["stations"].values():
                 if chat in (p.get("clients") or []):
                     p["clients"].remove(chat)
                     n += 1
-            tg.send(chat, "Сповіщення вимкнено. Щоб увімкнути знову, відкрийте посилання від менеджера." if n else "Ви не були підключені.", {"remove_keyboard": True})
+            tg.send(chat, "Сповіщення вимкнено. Щоб увімкнути знову, відкрийте посилання від менеджера." if n else
+                    "Підключення скасовано. Щоб підключитися знову, відкрийте посилання від менеджера." if was_pending else "Ви не були підключені.",
+                    {"remove_keyboard": True})
             for p in st["stations"].values():
                 (p.get("joins") or {}).pop(chat, None)
                 (p.get("pending") or {}).pop(chat, None)
             if n:
                 tg.staff_msg(f"👤 {who} отключил уведомления.")
+        elif cmd == "/queue" or not text.startswith("/") or not is_client:
+            client_queue(tg, st, chat, arg if cmd == "/queue" else text, who)
 
 
 # ---------------------------------------------------------------- вопросы клиентов -> группа -> ответ клиенту
@@ -3358,7 +3378,9 @@ def client_queue(tg, st, chat, text, who, sid=None):
     mine = [k for k, p in st["stations"].items() if chat in (p.get("clients") or [])]
     pend = [k for k, p in st["stations"].items() if chat in (p.get("pending") or {})]
     m = re.search(r"(?<!\d)([1-6])\s*[.,/ ]\s*([12])(?!\d)", text or "")
-    if pend and (sid in pend or not mine):  # ещё не подключён: ждём очередь
+    # ещё не подключён к станции из ссылки: ждём очередь. Номер без указания станции - для неё, даже если клиент
+    # уже подключён к другой (подсказка «напишіть номер черги сюди»), иначе менялась очередь другой станции
+    if pend and (sid in pend or not mine or sid is None):
         sid = sid if sid in pend else pend[0]
         if not m:
             pending_prompt(tg, st, sid, chat)
@@ -3612,19 +3634,45 @@ def staff_command(tg, st, cmd, arg):
 VOLT_KEY = re.compile(r"grid.*volt|volt.*grid", re.I)
 
 
+def grid_status(dev):
+    """Состояние сети по полю инвертора GridStatus / GridRelayStatus, если его значение понятно. Иначе None.
+    Значения у разных прошивок разные, поэтому понимаем только явные слова; числа не трактуем."""
+    for k in ("GridStatus", "GridRelayStatus"):
+        v = str((dev or {}).get(k) or "").strip().lower()
+        if not v:
+            continue
+        if re.search(r"off.?grid|disconnect|loss|lost|abnormal|fault|open|відключ|отключ", v):
+            return True
+        if re.search(r"on.?grid|^normal$|connect|close|^on$|підключ|подключ", v):
+            return False
+    return None
+
+
+THREE_PH = ("GridVoltageL1", "GridVoltageL2", "GridVoltageL3")
+
+
 def grid_state(lt, dev):
     """True - сети нет, False - сеть есть, None - не понять. Плюс способ определения."""
-    volts = [num(v) for k, v in (dev or {}).items() if k and VOLT_KEY.search(k)]
-    volts = [v for v in volts if v is not None]
+    volts = {k: num(v) for k, v in (dev or {}).items() if k and VOLT_KEY.search(k)}
+    volts = {k: v for k, v in volts.items() if v is not None}
     if volts:
-        return max(volts) < 50, "voltage"
+        ph = [volts[k] for k in THREE_PH if k in volts]
+        if len(ph) == 3 and max(ph) >= 50 and min(ph) < 50:
+            # трёхфазный Deye при пропаже одной фазы отключается от сети и работает от АКБ
+            return True, "phase"
+        return max(volts.values()) < 50, "voltage"
+    gs = grid_status(dev)
+    if gs is not None:
+        return gs, "status"
     load = num(lt.get("consumptionPower")) or 0
     grid = num(lt.get("wirePower", lt.get("gridPower")))
     if grid is None:
         return None, "none"
     if abs(grid) >= 30:
         return False, "power"
-    return (True if load > 300 else None), "power"
+    # из сети почти ничего не берётся: это может быть и отключение, и нагрузку покрывают панели / АКБ
+    # (режим по времени). По одной мощности «света нет» не утверждаем - иначе ложные «вимкнули».
+    return None, "power"
 
 
 # ---------------------------------------------------------------- проверка
@@ -4419,8 +4467,9 @@ def check(api, tg, st, dtek):
     if sns and not devdata:
         st["dev_fail"] = st.get("dev_fail", 0) + 1
         if st["dev_fail"] == 5:
-            tg.staff_msg("⚠️ Deye 5 проверок подряд не отдаёт данные инверторов (напряжение сети, АКБ). Свет определяется по мощности из сети — "
-                         "это медленнее и менее точно. Обычно это сбой Deye и проходит сам; бот напишет, когда данные вернутся.")
+            tg.staff_msg("⚠️ Deye 5 проверок подряд не отдаёт данные инверторов (напряжение сети, АКБ). Пока их нет, бот видит только «сеть есть», "
+                         "когда объект берёт мощность из сети; «света нет» по одной мощности не утверждает (её может покрывать АКБ или панели), "
+                         "поэтому новые отключения клиентам сейчас могут не приходить. Обычно это сбой Deye и проходит сам; бот напишет, когда данные вернутся.")
     else:
         if st.get("dev_fail", 0) >= 5:
             tg.staff_msg("✅ Данные инверторов из Deye снова приходят.")
@@ -4580,6 +4629,8 @@ def check(api, tg, st, dtek):
                         tg.staff_msg(f"🔴 <b>{title}</b>: инвертор не отвечает ({gone_ru}), при этом логгер на связи — это не Wi-Fi. Свяжитесь с клиентом."
                                      "\n\n<b>Как определено:</b> Deye Cloud показывает логгер «на связи», а инвертор «не на связи». Значит интернет на объекте есть, а данные не отдаёт сам инвертор: выключен, в аварии или потеряна связь логгера с ним.")
                     p["off_staff"] = cause == "inverter"  # Wi-Fi и севший АКБ - только клиенту
+                    if cause == "battery" and p.get("no_grid"):
+                        p["off_dead"] = True  # для журнала и отчёта: в это отключение станция садилась полностью
                     if tg.quiet():
                         p["night_off"] = True  # ночью не будим: если к 7:00 связь не вернётся, скажем в утренней сводке
                 elif p.get("off_told") and not p.get("off_staff") and p.get("offline_since") and \
@@ -4684,7 +4735,15 @@ def check(api, tg, st, dtek):
                 p.pop("gen_t", None)
             p["how"] = how
             if no_grid is True:
+                # «2 проверки подряд»: если предыдущее «сети нет» было давно (между ними данных не было), считаем заново.
+                # Время отключения - по первому замеру «сети нет» (часы Deye), а не по второму, подтверждающему.
+                seen_at = p.get("off_seen")
+                if not p.get("off_n") or not seen_at or (t - datetime.fromisoformat(seen_at)).total_seconds() > 20 * 60:
+                    p["off_n"] = 0
+                    dt_ = deye_time(lt)
+                    p["off_first"] = (dt_ if dt_ and timedelta(0) <= t - dt_ < timedelta(minutes=15) else t).isoformat()
                 p["off_n"] = p.get("off_n", 0) + 1
+                p["off_seen"] = t.isoformat()
                 need = 2  # «світло вимкнули» - только после 2 проверок подряд: один сбойный ноль напряжения клиентов не будит
                 if p.get("no_grid") and p.get("on_since"):
                     # свет дали и снова забрали - это то же отключение, отдельно не пишем
@@ -4696,7 +4755,8 @@ def check(api, tg, st, dtek):
                             p.pop(k, None)
                 if not p.get("no_grid") and p["off_n"] >= need:
                     p["no_grid"] = True
-                    p["off_since"] = t.isoformat()
+                    off_at = datetime.fromisoformat(p.get("off_first") or t.isoformat())
+                    p["off_since"] = off_at.isoformat()
                     p["off_soc"] = soc
                     p["off_kwh"], p["off_t"] = 0.0, t.isoformat()
                     p["off_snap"] = snapshot(dtek, t)  # график всех очередей на момент отключения
@@ -4716,9 +4776,11 @@ def check(api, tg, st, dtek):
                         (f"\nНа скільки вистачить заряду — кнопка «{BTN_LEFT}»." if soc is not None else "")
                     gkb = ({"inline_keyboard": [[{"text": "▶️ Запустив генератор", "callback_data": f"gq:{sid}:on"}]]}
                            if gen_ready(p) and p.get("gen_kind") == "ats" and p.get("gen_run") == "m" else None)
-                    tg.clients(chat, f"🟠 <b>{title}</b>: світло вимкнули о ~{hm(t)}.\n{kind[0].upper() + kind[1:] if kind[0] != chr(9889) else kind}.{bat}{fore}\nОб'єкт працює від станції.", urgent=True, markup=gkb)
+                    tg.clients(chat, f"🟠 <b>{title}</b>: світло вимкнули о ~{hm(off_at)}.\n{kind[0].upper() + kind[1:] if kind[0] != chr(9889) else kind}.{bat}{fore}\nОб'єкт працює від станції.", urgent=True, markup=gkb)
             elif no_grid is False:
                 p["off_n"] = 0
+                for k in ("off_first", "off_seen"):
+                    p.pop(k, None)
                 if p.get("no_grid"):
                     # Пишем «увімкнули» один раз, когда сеть держится стабильно, а не на каждое моргание.
                     p.setdefault("on_since", t.isoformat())
@@ -4731,7 +4793,7 @@ def check(api, tg, st, dtek):
                                           "min": round(mins), "planned": p.get("off_planned"), "flaps": p.get("flaps", 0),
                                           "soc_start": p.get("off_soc"), "soc_end": p.get("on_soc", soc), "soc_min": p.get("min_soc"),
                                           "kwh": round(p["off_kwh"], 1) if p.get("off_kwh") else None,
-                                          "emerg": bool(p.get("off_emerg")),
+                                          "emerg": bool(p.get("off_emerg")), "dead": bool(p.get("off_dead")),
                                           "m": sorted(k for k, ok in matches(p.get("off_snap"), start, back,
                                                       pairs=[tuple(queues(p))] if len(queues(p)) == 2 else ()).items() if ok)
                                                if p.get("off_snap") else None})
@@ -4741,7 +4803,7 @@ def check(api, tg, st, dtek):
                         fl = f"\nЗа цей час світло з'являлось і знову зникало: {p['flaps']} раз(и)." if p.get("flaps") else ""
                         tg.clients(chat, f"🟢 <b>{title}</b>: світло увімкнули о ~{hm(back)}, мережа стабільна.\nБез мережі: {dur(mins)}.{fl}{bat}", urgent=True)
                         good_moment(tg, p, mins, min(p.get("min_soc", 100), p.get("on_soc", soc) if p.get("on_soc", soc) is not None else 100), t)
-                        for k in ("no_grid", "off_since", "off_soc", "off_planned", "on_since", "on_soc", "flaps", "min_soc", "off_until", "off_kwh", "off_t", "off_snap", "off_emerg",
+                        for k in ("no_grid", "off_since", "off_soc", "off_planned", "on_since", "on_soc", "flaps", "min_soc", "off_until", "off_kwh", "off_t", "off_snap", "off_emerg", "off_dead",
                                   "ga_for", "ga_t", "ga_n", "ga_ans", "gen_force"):
                             p.pop(k, None)
                     elif "on_soc" not in p and soc is not None:
@@ -4892,15 +4954,22 @@ def dtek_alerts(tg, st, dtek):
         D["pend"].pop(k)
 
     # 3. напоминание за ~30 минут до отключения
+    # Смотрим и завтрашний день: отключение в 00:00 начинается «завтра», а напоминать о нём нужно в 23:30
     warned = D.setdefault("warned", {})
-    for q, people in by_q.items():
-        sl = (dtek["days"].get(today) or {}).get(q)
+    base = t.replace(hour=0, minute=0, second=0, microsecond=0)
+    days2 = ((today, base), (tomorrow, base + timedelta(days=1)))
+    # отключение, которое просто продолжается после полуночи, - не новое: о нём «вимкнуть о 00:00» не пишем
+    goes_on = lambda day, a, k: day == tomorrow and a == 0 and ((dtek["days"].get(today) or {}).get(k) or [0])[-1] == 2
+    for (day, d0), (q, people) in ((d, x) for d in days2 for x in by_q.items()):
+        sl = (dtek["days"].get(day) or {}).get(q)
         if sl is None:
             continue
         for a, b in intervals(sl, 2):
-            start = t.replace(hour=a // 2, minute=30 if a % 2 else 0, second=0, microsecond=0)
+            start = d0.replace(hour=a // 2, minute=30 if a % 2 else 0)
             left = (start - t).total_seconds() / 60
-            key = f"{today}|{q}|{a}"
+            key = f"{day}|{q}|{a}"
+            if goes_on(day, a, q):
+                continue
             if 0 < left <= 35 and key not in warned:
                 warned[key] = 1
                 for n, chat in people:
@@ -4908,13 +4977,15 @@ def dtek_alerts(tg, st, dtek):
                     tg.clients(chat, txt, night="silent")
     # 3б. две линии: напоминаем по реальному графику объекта (АВР - когда нет обеих линий; линия 1/2 - по ней;
     # схема ещё не определена - когда пропадает любая из линий)
-    for sid, p, title, q1, q2, chats in two:
+    for (day, d0), (sid, p, title, q1, q2, chats) in ((d, x) for d in days2 for x in two):
         mode = p.get("lines_mode") or "auto"
-        sl = (dtek["days"].get(today) or {}).get(eff_key(dtek, sid, p, q1))
+        sl = (dtek["days"].get(day) or {}).get(eff_key(dtek, sid, p, q1))
         for a, b in intervals(sl or [], 2):
-            start = t.replace(hour=a // 2, minute=30 if a % 2 else 0, second=0, microsecond=0)
+            start = d0.replace(hour=a // 2, minute=30 if a % 2 else 0)
             left = (start - t).total_seconds() / 60
-            key = f"{today}|L{sid}|{a}"
+            key = f"{day}|L{sid}|{a}"
+            if goes_on(day, a, eff_key(dtek, sid, p, q1)):
+                continue
             if 0 < left <= 35 and key not in warned:
                 warned[key] = 1
                 note = {"ats": " (обидві лінії)", "auto": " (одна з ліній)"}.get(mode, "")
@@ -4947,6 +5018,9 @@ def report(api, tg, st):
             r = rows[0] if rows else {}
             g, cns, buy = num(r.get("generationValue")), num(r.get("consumptionValue")), num(r.get("purchaseValue"))
             if g is not None:
+                g = max(0.0, g - port_gen(sid, ym))  # генератор на порту GEN Deye считает «выработкой»
+            p_has_pv = st["stations"][sid].get("has_pv") or (g or 0) >= 1
+            if g is not None and p_has_pv:  # у станций без панелей строку «виробили 0» не показываем
                 lines.append(f"☀️ Панелі виробили: {g:,.0f} кВт·год".replace(",", " "))
             if cns is not None:
                 lines.append(f"🏠 Об'єкт спожив: {cns:,.0f} кВт·год".replace(",", " "))
@@ -4964,7 +5038,11 @@ def report(api, tg, st):
             lines.append(f"Найдовше: {dur(max(r['min'] for r in out))}.")
             if unpl:
                 lines.append(f"Поза графіком (екстрені/аварійні): {len(unpl)}, {dur(sum(r['min'] for r in unpl))}.")
-            lines.append("Увесь цей час об'єкт працював від станції.")
+            dead = [r for r in out if r.get("dead")]
+            if dead:
+                lines.append(f"Під час {len(dead)} з них батарея розрядилась повністю і станція вимикалась до появи мережі.")
+            else:
+                lines.append("Увесь цей час об'єкт працював від станції.")
         else:
             lines.append("\n💡 Відключень світла за місяць програма не зафіксувала.")
         tg.clients(c["chats"], "\n".join(lines))
@@ -5062,7 +5140,7 @@ def crm_export(st, force=False):
             cap, cap_how = None, ""
         stations.append({
             "sid": sid, "name": p.get("name"), "title": p.get("title") or "", "queue": p.get("queue"), "queue2": p.get("queue2"),
-            "clients": len(p.get("clients") or []), "client_names": [str(n) for n in (p.get("names") or {}).values()],
+            "clients": len(p.get("clients") or []), "client_names": [html.unescape(str(n)) for n in (p.get("names") or {}).values()],
             "offline": bool(p.get("offline")), "no_grid": bool(p.get("no_grid")),
             "off_since": p.get("off_since") if p.get("no_grid") else None,
             "soc": last.get("soc"), "load_kw": round(last["load"] / 1000, 1) if last.get("load") is not None else None,
@@ -5295,6 +5373,7 @@ def main():
             tg.staff_msg("⚠️ Диагностика: не получилось войти в Deye Cloud. Проверьте секреты DEYE_APP_ID, DEYE_APP_SECRET, DEYE_EMAIL, DEYE_PASSWORD.")
             print("Диагностика: ошибка,", type(e).__name__)
     elif mode == "report":
+        st["report_month"] = now().strftime("%Y-%m")  # ручной отчёт: автоматический (staff_daily 1-го) этот месяц уже не шлёт
         try:
             print("Отчётов:", report(api, tg, st))
         except Exception as e:
@@ -5328,7 +5407,7 @@ def main():
                       "dkw_h", "last_soc_t", "soc_sus", "miss_n", "gen_flip", "gen_bad", "gen_drain", "ph_over", "f_h", "gen_why", "gen_t", "v_h", "gen_sc", "gen_strong",
                       # телеметрия, которая меняется почти каждую проверку: в репозиторий из-за неё не коммитим
                       # (в кэше она есть всегда, в репозиторий попадает с резервной копией раз в 6 часов)
-                      "mi_t", "mi_now", "mi_gen", "mi_day", "pvk_h", "gen_port_seen", "gen_port_n", "off_seen"):
+                      "mi_t", "mi_now", "mi_gen", "mi_day", "pvk_h", "gen_port_seen", "gen_port_n", "off_seen", "off_first"):
                 q.pop(k, None)
         return x
 
