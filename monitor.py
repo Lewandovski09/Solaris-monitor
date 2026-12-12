@@ -3036,7 +3036,9 @@ def write_snapshot(st, dtek, api=None):
                 if lvl < 3:
                     queue += [(b.get("callback_data"), lvl + 1) for _, mk in r["m"] for row in ((mk or {}).get("inline_keyboard") or []) for b in row]
         chats[str(staff)] = {"kb": None, "t": t_ans, "cb": cb_ans}
-    data = json.dumps({"at": int(time.time()), "v": 2, "clear": list(CLEAR_KINDS), "chats": chats, "save": save,
+    # «известные» чаты без готовых ответов: ещё выбирают очередь. Остальным незнакомцам Vercel пропускает только шаги подключения
+    known = sorted({str(c) for p in st["stations"].values() for c in (p.get("pending") or {})} - set(chats))
+    data = json.dumps({"at": int(time.time()), "v": 2, "clear": list(CLEAR_KINDS), "chats": chats, "save": save, "known": known,
                        "saved_txt": f"Змінити можна будь-коли кнопкою «{BTN_SAVE}». За який період порахувати?"}, ensure_ascii=False).encode("utf-8")
     iv = secrets.token_hex(16)
     r = subprocess.run(["openssl", "enc", "-aes-256-cbc", "-base64", "-A", "-K", hashlib.sha256(key.encode()).hexdigest(), "-iv", iv],

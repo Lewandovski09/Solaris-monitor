@@ -29,7 +29,30 @@ async function snapshot(key) {
   const d = crypto.createDecipheriv("aes-256-cbc", crypto.createHash("sha256").update(key).digest(), Buffer.from(iv.trim(), "hex"));
   const snap = JSON.parse(Buffer.concat([d.update(Buffer.from(body.trim(), "base64")), d.final()]).toString("utf8"));
   snap.age = Date.now() / 1000 - snap.at;
-  return snap.age < 600 ? snap : null; // older than 10 minutes - not trusted
+  return snap; // answers are used only from a snapshot younger than 10 minutes (see fast); the chat list - from any
+}
+
+// Who may reach the bot. Every update that gets past here costs a commit and a workflow run on GitHub, so updates
+// from strangers are limited to joining steps (/start <code>, queue number or queue button, /stop).
+// No snapshot (not written yet / unreadable): allow everything, as before.
+const QUEUE_TEXT = /^[1-6]\s*[.,/ ]\s*[12]$/;
+function allowed(snap, chat, isStaff, cq, msg, text) {
+  if (isStaff || !snap) return true;
+  if ((snap.chats || {})[chat] || (snap.known || []).includes(chat)) return true;
+  if (cq) return /^cq:/.test(String(cq.data || ""));
+  if ((msg.chat || {}).type !== "private") return false; // other groups the bot was added to
+  return /^\/start\s+\S+/.test(text) || /^\/stop(@\S+)?$/.test(text) || QUEUE_TEXT.test(text);
+}
+
+// Best-effort flood limit per chat (memory of a warm Vercel instance): at most 20 updates a minute.
+const seenAt = new Map();
+function flooding(chat) {
+  const now = Date.now();
+  const list = (seenAt.get(chat) || []).filter((x) => now - x < 60000);
+  list.push(now);
+  seenAt.set(chat, list);
+  if (seenAt.size > 5000) seenAt.clear();
+  return list.length > 20;
 }
 
 // «На скільки вистачить заряду»: клиент ждёт данные на этот момент - снимок не старше 7 минут, иначе бот спросит Deye сам
@@ -42,7 +65,7 @@ async function tgCall(method, body) {
   });
 }
 
-async function fast(key, upd) {
+async function fast(snap, upd) {
   const cq = upd.callback_query;
   const msg = upd.message || {};
   const chat = String(cq ? ((cq.message || {}).chat || {}).id : (msg.chat || {}).id);
@@ -55,9 +78,8 @@ async function fast(key, upd) {
     const parts = String(msg.text || "").trim().split(/\s+/);
     look = [parts[0].split("@")[0]].concat(parts.slice(1)).join(" ").toLowerCase();
   }
-  let snap;
-  try { snap = await snapshot(key); } catch (e) { return null; }
-  const c = snap && snap.chats && snap.chats[chat];
+  if (!snap || !(snap.age < 600)) return null; // older than 10 minutes - not trusted
+  const c = snap.chats && snap.chats[chat];
   if (!c) return null;
   if (needsFresh(cq, look) && snap.age > 420) return null;
   const sv = saveFast(snap, c, chat, cq, msg);
@@ -123,8 +145,19 @@ function saveFast(snap, c, chat, cq, msg) {
   } catch (err) { return null; }
 }
 
+// Answers in the snapshot are already cut to 4000 by the bot with tags kept whole; this only guards against a cut
+// inside a tag or an &entity; (Telegram would then reject the whole message).
+function cut(text) {
+  let t = String(text);
+  if (t.length <= 4000) return t;
+  t = t.slice(0, 3990);
+  if (t.lastIndexOf("<") > t.lastIndexOf(">")) t = t.slice(0, t.lastIndexOf("<"));
+  if (t.lastIndexOf("&") > t.lastIndexOf(";")) t = t.slice(0, t.lastIndexOf("&"));
+  return t + "…";
+}
+
 function msgBody(chat, text, markup) {
-  const b = { chat_id: chat, text: String(text).slice(0, 4000), parse_mode: "HTML", disable_web_page_preview: true };
+  const b = { chat_id: chat, text: cut(text), parse_mode: "HTML", disable_web_page_preview: true };
   if (markup) b.reply_markup = markup;
   return b;
 }
@@ -175,7 +208,17 @@ module.exports = async (req, res) => {
   const ok = cq || (text.startsWith("/") && text.length <= 300) || ((isPrivate || staffReply) && (text || media) && text.length <= 4000);
   if (!ok) return res.status(200).send("skip");
 
-  const quick = await fast(key, upd);
+  const chatId = String(cq ? ((cq.message || {}).chat || {}).id : (msg.chat || {}).id);
+  const isStaffChat = !!staffChat && chatId === staffChat;
+  let snap = null;
+  try { snap = await snapshot(key); } catch (e) { snap = null; }
+  if (!allowed(snap, chatId, isStaffChat, cq, msg, text)) return res.status(200).send("skip: unknown chat");
+  if (!isStaffChat && flooding(chatId)) {
+    return cq ? res.status(200).json({ method: "answerCallbackQuery", callback_query_id: cq.id, text: "Забагато натискань, спробуйте за хвилину" })
+              : res.status(200).send("skip: flood");
+  }
+
+  const quick = await fast(snap, upd);
   if (quick && process.env.TELEGRAM_TOKEN) {
     // мгновенный ответ из снимка
     if (cq && cq.message && quick.clear && quick.clear.includes(String(cq.data || "").split(":")[0]) && cq.data !== "cq:?")

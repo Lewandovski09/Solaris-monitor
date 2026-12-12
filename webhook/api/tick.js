@@ -1,7 +1,25 @@
 // Timer endpoint for the Solaris monitor: an external scheduler (cron-job.org) opens this URL,
-// and it starts one station check on GitHub. No secrets in the URL: repeated calls are harmless,
-// because a check is skipped when one ran less than 100 seconds ago or is still running.
+// and it starts one station check on GitHub. A check is skipped when one ran less than 100 seconds ago or is still running.
+// Access: when TICK_KEY is set in Vercel, the URL must carry ?k=<TICK_KEY> (or the Vercel Cron header with CRON_SECRET).
+// Without it anyone who knows the public URL could spend the GitHub token's hourly API limit and stop the checks.
+const crypto = require("crypto");
 const REPO = process.env.GITHUB_REPO || "Lewandovski09/Solaris-monitor";
+
+function same(a, b) {
+  const x = Buffer.from(String(a)), y = Buffer.from(String(b));
+  return x.length === y.length && crypto.timingSafeEqual(x, y);
+}
+// need: which env var turns the check on for this endpoint ("TICK_KEY" for /api/tick, "CRON_SECRET" for /api/watchdog).
+// Not set - the endpoint stays open as before (with a warning in the Vercel log), so nothing breaks before it is configured.
+function authorized(req, need) {
+  const key = process.env.TICK_KEY || "", cron = process.env.CRON_SECRET || "";
+  if (!process.env[need]) {
+    console.warn(need + " is not set: " + (req.url || "endpoint") + " is open to anyone");
+    return true;
+  }
+  const q = String((req.query && req.query.k) || ""), h = String((req.headers && req.headers.authorization) || "");
+  return (!!key && same(q, key)) || (!!cron && same(h, "Bearer " + cron));
+}
 
 function gh(path, method, body) {
   return fetch("https://api.github.com/repos/" + REPO + path, {
@@ -30,6 +48,7 @@ async function alert(text, force) {
   } catch (e) {}
 }
 async function handler(req, res) {
+  if (!authorized(req, "TICK_KEY")) return res.status(401).send("unauthorized");
   if (!process.env.GITHUB_TOKEN) return res.status(500).send("not configured");
   const r = await gh("/actions/workflows/monitor.yml/runs?per_page=10", "GET");
   if (!r.ok) {
@@ -46,8 +65,14 @@ async function handler(req, res) {
   const last = runs.length ? Date.parse(runs[0].created_at) : 0;
   // Health signal for cron-job.org: when no run has succeeded for 15 minutes, answer HTTP 500,
   // so cron-job.org marks the job as failed and e-mails the owner ("notify on failure").
-  const ok = runs.filter((x) => x.conclusion === "success").map((x) => Date.parse(x.created_at));
-  const staleMin = Math.round((Date.now() - (ok.length ? Math.max(...ok) : 0)) / 60000);
+  let ok = runs.filter((x) => x.conclusion === "success").map((x) => Date.parse(x.created_at));
+  if (!ok.length) {
+    // the last 10 runs can all be cancelled (busy buttons) - then ask GitHub for the last successful run directly,
+    // otherwise "no successful checks for 29 million minutes" goes to the staff group
+    const r2 = await gh("/actions/workflows/monitor.yml/runs?status=success&per_page=1", "GET");
+    if (r2.ok) ok = ((await r2.json()).workflow_runs || []).map((x) => Date.parse(x.created_at));
+  }
+  const staleMin = Math.round((Date.now() - (ok.length ? Math.max(...ok) : last || Date.now())) / 60000);
   const stale = staleMin > 15;
   if (stale) {
     const failed = runs.slice(0, 3).filter((x) => x.conclusion === "failure").length;
@@ -71,3 +96,4 @@ async function handler(req, res) {
 module.exports = handler;
 module.exports.alert = alert;
 module.exports.gh = gh;
+module.exports.authorized = authorized;
