@@ -57,14 +57,44 @@ jobs:
 
       - name: Расшифровать состояние
         run: |
-          SRC=state.enc
-          if [ -f /tmp/solaris-cache/state.enc ]; then SRC=/tmp/solaris-cache/state.enc; fi
-          if [ -f "$SRC" ]; then
-            openssl enc -d -aes-256-cbc -pbkdf2 -pass env:STATE_KEY -in "$SRC" -out "$STATE_FILE" || {
-              echo "память из кэша не расшифровалась, берём из репозитория"
-              if [ -f state.enc ]; then openssl enc -d -aes-256-cbc -pbkdf2 -pass env:STATE_KEY -in state.enc -out "$STATE_FILE" || echo "начинаем с чистого"; fi
-            }
-          fi
+          # Расшифровываем во временный файл и принимаем только целый JSON. При неверном ключе openssl всё равно
+          # пишет мусор, и раньше программа начинала с пустой памяти и записывала её в репозиторий.
+          # Сначала новый формат (600 000 итераций PBKDF2), потом прежний (10 000 по умолчанию).
+          dec() {
+            for it in "-iter 600000" ""; do
+              if openssl enc -d -aes-256-cbc -pbkdf2 $it -pass env:STATE_KEY -in "$1" -out "$2.tmp" 2>/dev/null \
+                 && python3 -c 'import json,sys; json.load(open(sys.argv[1], encoding="utf-8"))' "$2.tmp" 2>/dev/null; then
+                mv "$2.tmp" "$2"; return 0
+              fi
+            done
+            rm -f "$2.tmp"; return 1
+          }
+          have=""
+          rm -f /tmp/st-cache.json /tmp/st-repo.json "$STATE_FILE" "$STATE_FILE.lost"
+          if [ -f /tmp/solaris-cache/state.enc ]; then have=1; dec /tmp/solaris-cache/state.enc /tmp/st-cache.json || echo "память из кэша не расшифровалась"; fi
+          if [ -f state.enc ]; then have=1; dec state.enc /tmp/st-repo.json || echo "память из репозитория не расшифровалась"; fi
+          # Обе копии целы - берём более свежую (кэш мог не сохраниться, тогда в нём старая версия)
+          python3 - <<'PY'
+          import json, os, shutil
+          from datetime import datetime
+          def at(path):
+              try:
+                  return datetime.fromisoformat(json.load(open(path, encoding="utf-8")).get("saved_at") or "")
+              except Exception:
+                  return None
+          c, r = "/tmp/st-cache.json", "/tmp/st-repo.json"
+          pick = None
+          if os.path.exists(c) and os.path.exists(r):
+              ac, ar = at(c), at(r)
+              pick = r if (ar and (not ac or ar > ac)) else c
+          elif os.path.exists(c) or os.path.exists(r):
+              pick = c if os.path.exists(c) else r
+          if pick:
+              shutil.copy(pick, os.environ["STATE_FILE"])
+              print("память:", "кэш" if pick == c else "репозиторий")
+          PY
+          # Память была, но не расшифровалась ни одна копия: программа остановится, ничего не перезаписав
+          if [ -n "$have" ] && [ ! -f "$STATE_FILE" ]; then touch "$STATE_FILE.lost"; fi
 
       - name: Запуск
         run: |
@@ -78,7 +108,7 @@ jobs:
         run: |
           mkdir -p /tmp/solaris-cache
           if [ -f "$STATE_FILE" ]; then
-            openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:STATE_KEY -in "$STATE_FILE" -out /tmp/solaris-cache/state.enc
+            openssl enc -aes-256-cbc -pbkdf2 -iter 600000 -salt -pass env:STATE_KEY -in "$STATE_FILE" -out /tmp/solaris-cache/state.enc
           fi
           # режим peek: отчёт для Claude. Случайный ключ шифрует отчёт, сам ключ - открытым ключом claude_pub.pem
           if [ -f "$STATE_FILE.peek" ] && [ -f claude_pub.pem ]; then

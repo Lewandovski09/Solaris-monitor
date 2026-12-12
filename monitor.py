@@ -91,11 +91,15 @@ def esc(s):
 
 # ---------------------------------------------------------------- состояние
 def load_state():
-    try:
-        with open(STATE, encoding="utf-8") as f:
-            st = json.load(f)
-    except Exception:
-        st = {}
+    st = {}
+    if os.path.exists(STATE):
+        try:
+            with open(STATE, encoding="utf-8") as f:
+                st = json.load(f)
+        except Exception:
+            # файл памяти есть, но испорчен: не начинаем с пустой памяти - иначе её запишем поверх настоящей
+            print("Память повреждена - остановка без изменений")
+            sys.exit(1)
     st.setdefault("stations", {})
     st.setdefault("log", [])
     st.setdefault("dtek", {})
@@ -106,8 +110,11 @@ def load_state():
 def save_state(st):
     cut = (now() - timedelta(days=100)).isoformat()
     st["log"] = [r for r in st["log"] if r.get("start", "") >= cut]
-    with open(STATE, "w", encoding="utf-8") as f:
+    st["saved_at"] = now().isoformat()  # по нему шаг расшифровки выбирает более свежую копию (кэш или репозиторий)
+    tmp = STATE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:  # сначала во временный файл: оборванная запись не портит память
         json.dump(st, f, ensure_ascii=False, indent=1, sort_keys=True)
+    os.replace(tmp, STATE)
 
 
 # ---------------------------------------------------------------- Telegram
@@ -5090,7 +5097,8 @@ def main():
     tg = Telegram()
     # Память в репозитории есть, а расшифровать её не вышло (сменили STATE_KEY, повредился файл):
     # не начинаем с чистого листа - иначе потеряются клиенты, очереди и журнал. Останавливаемся и пишем в группу.
-    if mode != "test" and not os.path.exists(STATE) and os.path.exists(os.path.join(HERE, "state.enc")) and env("STATE_FILE"):
+    lost = os.path.exists(STATE + ".lost")  # шаг расшифровки: память была, но ни одна копия не расшифровалась
+    if mode != "test" and (lost or (not os.path.exists(STATE) and os.path.exists(os.path.join(HERE, "state.enc")) and env("STATE_FILE"))):
         if now().minute % 30 < 2:  # не чаще раза в ~30 минут
             tg.staff_msg("🆘 <b>Бот остановлен: память не расшифровалась.</b> Клиенты, очереди и журнал целы в файле state.enc, "
                          "бот их не трогает. Сообщения клиентам сейчас не уходят.\n"
@@ -5196,7 +5204,8 @@ def main():
     # (клиенты, очереди, отключения, отправленные сообщения) или раз в 6 часов как резервная копия.
     def durable(x):
         x = json.loads(json.dumps(x, sort_keys=True, ensure_ascii=False))
-        for k in ("last_check", "last_check_at", "alerts_at", "committed_at", "dev_fail", "api_fail", "api_fail_since", "last_err", "err_sent", "hcache", "kb_sent", "crm_at"):
+        for k in ("last_check", "last_check_at", "alerts_at", "committed_at", "saved_at", "dev_fail", "api_fail", "api_fail_since", "last_err", "err_sent", "hcache", "kb_sent", "crm_at",
+                  "wx", "deye_tok"):
             x.pop(k, None)
         x.get("tg", {}).pop("done", None)
         x.get("tg", {}).pop("offset", None)
@@ -5204,16 +5213,21 @@ def main():
             x.get("dtek", {}).pop(k, None)
         for q in x.get("stations", {}).values():
             for k in ("last", "last_soc", "pv", "off_n", "min_soc", "on_soc", "lowv_min", "ovl_max", "nosoc", "how", "off_kwh", "off_t", "cap_deye", "cap_deye1", "cap_sig", "cap_sig_new", "cap_sig_n", "cap_rejected",
-                      "dkw_h", "last_soc_t", "soc_sus", "miss_n", "gen_flip", "gen_bad", "gen_drain", "ph_over", "f_h", "gen_why", "gen_t", "v_h", "gen_sc", "gen_strong"):
+                      "dkw_h", "last_soc_t", "soc_sus", "miss_n", "gen_flip", "gen_bad", "gen_drain", "ph_over", "f_h", "gen_why", "gen_t", "v_h", "gen_sc", "gen_strong",
+                      # телеметрия, которая меняется почти каждую проверку: в репозиторий из-за неё не коммитим
+                      # (в кэше она есть всегда, в репозиторий попадает с резервной копией раз в 6 часов)
+                      "mi_t", "mi_now", "mi_gen", "mi_day", "pvk_h", "gen_port_seen", "gen_port_n", "off_seen"):
                 q.pop(k, None)
         return x
 
     last_commit = st.get("committed_at")
     stale = not last_commit or (now() - datetime.fromisoformat(last_commit)).total_seconds() > 6 * 3600
-    if durable(json.loads(before)) != durable(st) or stale or os.path.exists(STATE + ".changed"):
+    commit = durable(json.loads(before)) != durable(st) or stale or os.path.exists(STATE + ".changed")
+    if commit:
         st["committed_at"] = now().isoformat()
-        open(STATE + ".commit", "w").close()
     save_state(st)
+    if commit:  # флаг для шага «в репозиторий» - только после того, как память целиком записана
+        open(STATE + ".commit", "w").close()
 
 
 if __name__ == "__main__":
