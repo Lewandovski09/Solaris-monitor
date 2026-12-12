@@ -3,3 +3,4 @@ state.json.changed
 __pycache__/
 *.ini
 .env
+claude_peek/
