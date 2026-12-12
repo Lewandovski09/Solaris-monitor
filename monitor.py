@@ -4165,13 +4165,26 @@ def problems(tg, st, p, title, dev, soc, load, low_soc, t, no_grid):
     else:
         p.pop("lowgrid_since", None)
         p.pop("lowgrid_sent", None)
-    # 3. температура АКБ
+    # 3. температура АКБ.
+    # При обрыве связи инвертора с BMS Deye отдаёт нули, и температура приходит как -100°C
+    # (ноль в сыром значении со сдвигом). Поэтому: значения вне -30…80°C — сбой связи, не температура;
+    # тревога — только если температура вне нормы держится 15+ минут подряд.
     bt = num(dev.get("Temperature- Battery"))
-    if bt is not None and (bt < 2 or bt > 48) and p.get("bt_day") != t.strftime("%Y-%m-%d"):
-        p["bt_day"] = t.strftime("%Y-%m-%d")
-        tg.staff_msg(f"🛠 <b>{title}</b>: температура АКБ {bt:.0f}°C.\n" + (
-            "Литиевые батареи нельзя заряжать на морозе: BMS ограничит или запретит заряд, и к отключению света батарея может оказаться пустой. Нужен обогрев или перенос в тёплое помещение."
-            if bt < 2 else "Перегрев сокращает срок службы и может вызвать отключение батареи. Проверить вентиляцию и нагрузку."))
+    if bt is not None and not (-30 <= bt <= 80):
+        bt = None
+    bad = bt is not None and (bt < 2 or bt > 48)
+    if not bad:
+        p.pop("bt_since", None)
+    else:
+        p.setdefault("bt_since", t.isoformat())
+        bt_mins = (t - datetime.fromisoformat(p["bt_since"])).total_seconds() / 60
+        if bt_mins >= 15 and p.get("bt_day") != t.strftime("%Y-%m-%d"):
+            p["bt_day"] = t.strftime("%Y-%m-%d")
+            tg.staff_msg(f"🛠 <b>{title}</b>: температура АКБ {bt:.0f}°C.\n" + (
+                "Литиевые батареи нельзя заряжать на морозе: BMS ограничит или запретит заряд, и к отключению света батарея может оказаться пустой. Нужен обогрев или перенос в тёплое помещение."
+                if bt < 2 else "Перегрев сокращает срок службы и может вызвать отключение батареи. Проверить вентиляцию и нагрузку.")
+                + f"\n\n<b>Как определено:</b> температура АКБ в Deye ниже 2°C или выше 48°C держится {dur_ru(bt_mins)} (с {since_hm(datetime.fromisoformat(p['bt_since']))}). "
+                "Короткие провалы связи с BMS, когда Deye показывает нули и −100°C, не считаются.")
     # 4. прошивка изменилась
     fw = {k: str(dev.get(k)) for k in ("MAIN", "HMI") if dev.get(k)}
     if fw:
