@@ -1,5 +1,6 @@
 // Timer endpoint for the Solaris monitor: an external scheduler (cron-job.org) opens this URL,
 // and it starts one station check on GitHub. A check is skipped when one ran less than 100 seconds ago or is still running.
+// A run that hung or never got a runner from GitHub is cancelled after a few minutes and replaced (see QUEUE_MAX_MIN).
 // Access: when TICK_KEY is set in Vercel, the URL must carry ?k=<TICK_KEY> (or the Vercel Cron header with CRON_SECRET).
 // Without it anyone who knows the public URL could spend the GitHub token's hourly API limit and stop the checks.
 const crypto = require("crypto");
@@ -60,8 +61,30 @@ async function handler(req, res) {
     return res.status(502).send("github " + r.status);
   }
   const runs = ((await r.json()).workflow_runs || []);
-  // a run stuck in the queue for over 15 minutes (GitHub outage) must not block checks forever
-  const busy = runs.some((x) => x.status !== "completed" && Date.now() - Date.parse(x.created_at) < 15 * 60 * 1000);
+  // Stuck runs. A check is limited to 6 minutes (timeout-minutes in monitor.yml), so:
+  // - a run that is running longer than RUN_MAX_MIN has hung;
+  // - a run that has not started (no runner from GitHub) for longer than QUEUE_MAX_MIN is stuck in the queue,
+  //   unless a healthy run is going right now (then it simply waits its turn in the concurrency group).
+  // Stuck runs are cancelled and a new check starts at once, instead of waiting 15 minutes as before.
+  const QUEUE_MAX_MIN = 5, RUN_MAX_MIN = 9;
+  const now0 = Date.now();
+  const ageMin = (t) => (now0 - Date.parse(t)) / 60000;
+  const open = runs.filter((x) => x.status !== "completed");
+  const running = open.filter((x) => x.status === "in_progress");
+  const healthy = running.filter((x) => ageMin(x.run_started_at || x.created_at) < RUN_MAX_MIN);
+  const stuck = open.filter((x) =>
+    x.status === "in_progress" ? ageMin(x.run_started_at || x.created_at) >= RUN_MAX_MIN
+                               : !healthy.length && ageMin(x.created_at) >= QUEUE_MAX_MIN);
+  for (const x of stuck) {
+    try {
+      let c = await gh("/actions/runs/" + x.id + "/cancel", "POST");
+      // 409: GitHub cannot cancel it the usual way (e.g. it never got a runner) - force-cancel
+      if (c.status === 409) c = await gh("/actions/runs/" + x.id + "/force-cancel", "POST");
+      console.warn("cancelled stuck run " + x.id + " (" + x.status + ", " + Math.round(ageMin(x.created_at)) + " min): " + c.status);
+    } catch (e) { console.warn("cancel failed for run " + x.id + ": " + e); }
+  }
+  // a stuck run that GitHub still lists as not completed must not block checks forever (old 15-minute rule kept as a backstop)
+  const busy = open.some((x) => !stuck.includes(x) && now0 - Date.parse(x.created_at) < 15 * 60 * 1000);
   const last = runs.length ? Date.parse(runs[0].created_at) : 0;
   // Health signal for cron-job.org: when no run has succeeded for 15 minutes, answer HTTP 500,
   // so cron-job.org marks the job as failed and e-mails the owner ("notify on failure").
@@ -95,5 +118,7 @@ async function handler(req, res) {
 }
 module.exports = handler;
 module.exports.alert = alert;
+module.exports.gh = gh;
+module.exports.authorized = authorized;
 module.exports.gh = gh;
 module.exports.authorized = authorized;
