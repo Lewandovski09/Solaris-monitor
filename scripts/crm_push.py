@@ -1,6 +1,7 @@
 """Отправка выгрузки бота в Solaris CRM (https://solaris-crm.pages.dev/api/sync).
 Запускается шагом GitHub Actions, если задан секрет CRM_SYNC_KEY. Ничего не ломает: любые ошибки только печатаются."""
 import json, os, sys, urllib.request
+from datetime import datetime, timedelta
 
 def main():
     key = os.environ.get("CRM_SYNC_KEY", "").strip()
@@ -13,9 +14,14 @@ def main():
     for s in d.get("stations", []):
         s = dict(s); s.pop("fw", None); s["syncedAt"] = d.get("at")
         ops.append({"col": "stations", "id": "st_" + str(s["sid"]), "data": s, "merge": True})
-    for e in d.get("events", [])[-400:]:
+    events, asks = d.get("events", [])[-400:], d.get("questions", [])[-200:]
+    if not d.get("full", True):  # между полными выгрузками - только свежее; с запасом в 3 часа, если отправка не прошла
+        cut = (datetime.fromisoformat(d["at"]) - timedelta(hours=3)).isoformat()
+        events = [e for e in events if str(e.get("at") or "") >= cut]
+        asks = [q for q in asks if max(str(q.get("at") or ""), str(q.get("answered") or "")) >= cut]
+    for e in events:
         ops.append({"col": "botevents", "id": "e_" + str(e["id"]), "data": e, "merge": True})
-    for q in d.get("questions", [])[-200:]:
+    for q in asks:
         ops.append({"col": "botq", "id": "q_" + str(q["id"]), "data": q, "merge": True})
     for i in range(0, len(ops), 200):
         req = urllib.request.Request(url, data=json.dumps({"ops": ops[i:i + 200]}, ensure_ascii=False, default=str).encode(),

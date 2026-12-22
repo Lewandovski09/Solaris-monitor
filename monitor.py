@@ -3834,8 +3834,28 @@ def explain(name):
     return "ошибка инвертора", "по этому коду готового объяснения нет.", "Посмотреть код в инструкции к инвертору или спросить поддержку Deye."
 
 
+def al_log(p, items, t):
+    """Ошибки инвертора и АКБ за 7 дней - для карточки станции в Solaris CRM. На сообщения в группу не влияет.
+    act - ошибка есть в свежем ответе Deye и ещё не снята. Deye отдаёт только последние сутки: ошибку старше суток,
+    у которой не пришло время снятия, активной не называем."""
+    log = {a["id"]: dict(a, act=False) for a in p.get("al_log") or []}
+    for a in items:
+        s0, e0 = num(a.get("alertStartTime")), num(a.get("alertEndTime"))
+        if not s0:
+            continue
+        ended = bool(e0 and e0 > s0)
+        name = str(a.get("alertName") or "?").replace("\xa0", " ")
+        iso = lambda x: datetime.fromtimestamp(x / 1000 if x > 1e11 else x, KYIV).isoformat()
+        log[str(a.get("alertId"))] = {"id": str(a.get("alertId")), "name": name[:80], "what": explain(name)[0][:200],
+                                      "bat": str(a.get("deviceType", "")).upper() == "BATTERY",
+                                      "start": iso(s0), "end": iso(e0) if ended else None, "act": not ended}
+    cut = (t - timedelta(days=7)).isoformat()
+    p["al_log"] = sorted((a for a in log.values() if a["start"] >= cut or a["act"]), key=lambda a: a["start"])[-30:]
+
+
 def device_alerts(tg, p, title, items, t):
     """Ошибки и аварии инвертора из Deye Cloud -> в группу, с возможными причинами."""
+    al_log(p, items, t)
     seen = set(p.get("al_seen") or [])
     first = "al_seen" not in p
     lastn = p.setdefault("al_last", {})
@@ -5238,7 +5258,24 @@ def peek(api, st):
     print("peek: станций", len(out["stations"]))
 
 
-CRM_EVERY_MIN = 50  # выгрузка для Solaris CRM - не чаще раза в 50 минут
+CRM_EVERY_MIN = 5  # станции для Solaris CRM - не чаще раза в 5 минут (по факту 6-8: проверки идут раз в 2 минуты)
+CRM_FULL_MIN = 50  # все сообщения и вопросы за 30 дней - раз в 50 минут, между ними scripts/crm_push.py шлёт только новые
+
+
+def crm_gen(api, sid, p):
+    """Выработка для CRM: сегодня, вчера, 7 дней, месяц. Запросы те же, что у кнопки «Виробіток», с общим кэшем на 20 минут.
+    Deye не ответил - полей нет, и в CRM остаются прежние цифры со своей датой."""
+    if not p.get("has_pv") or p.get("miss_n") or not getattr(api, "token", None):
+        return {}
+    try:
+        days, mon = pv_days(api, sid, 8), pv_month(api, sid)
+    except Exception:
+        return {}
+    t = now()
+    d = lambda n: (t - timedelta(days=n)).strftime("%Y-%m-%d")
+    g = lambda k: round(days[k]["gen"], 1) if k in days else None
+    return {"gen_date": d(0), "gen_today": g(d(0)), "gen_yest": g(d(1)),
+            "gen_7d": round(sum(days[k]["gen"] for k in map(d, range(7)) if k in days), 1), "gen_month": round(mon["gen"], 1)}
 
 
 def crm_collect(st, tg):
@@ -5255,13 +5292,15 @@ def crm_collect(st, tg):
     st["crm_ev"] = [e for e in ev if e.get("at", "") >= cut][-400:]
 
 
-def crm_export(st, force=False):
+def crm_export(st, force=False, api=None):
     """Выгрузка для Solaris CRM (с 10.12.2026, решение владельца): станции, их состояние, клиенты бота, сообщения группы,
     вопросы клиентов. Шифруется открытым ключом crm_pub.pem (шаг GitHub Actions) и кладётся в ветку crm.
     Прочитать может только задача Claude, у которой закрытый ключ."""
     la = st.get("crm_at")
     if not force and la and (now() - datetime.fromisoformat(la)).total_seconds() < CRM_EVERY_MIN * 60:
         return
+    lf = st.get("crm_full_at")
+    full = force or not lf or (now() - datetime.fromisoformat(lf)).total_seconds() >= CRM_FULL_MIN * 60
     bot = (st.get("tg") or {}).get("bot") or ""
     stations = []
     for sid, p in st["stations"].items():
@@ -5281,15 +5320,21 @@ def crm_export(st, force=False):
             "generator": gen_label_ru(p) if gen_ready(p) else "", "fw": p.get("fw"),
             "link": f"https://t.me/{bot}?start={p['code']}" if bot and p.get("code") else "",
             "outages_30d": len([r for r in st["log"] if r.get("sid") == sid and r.get("start", "") >= (now() - timedelta(days=30)).isoformat()]),
+            "missing": p.get("miss_n", 0) >= 3,  # станции нет в аккаунте Deye: последние данные старые
+            "pv_kw": round(last["pv"] / 1000, 1) if last.get("pv") is not None else None,
+            "errors": [{k: a.get(k) for k in ("name", "what", "bat", "start", "end", "act")} for a in p.get("al_log") or []],
+            **crm_gen(api, sid, p),
         })
     asks = []
     for k, a in (st.get("ask") or {}).items():
         objs = [str((p.get("title") or p.get("name") or "")) for sid, p in st["stations"].items() if a.get("chat") in (p.get("clients") or [])]
         asks.append({"id": k, "who": re.sub(r"<[^>]+>", "", str(a.get("who") or "")), "at": a.get("at"), "answered": a.get("answered"), "objects": objs})
-    data = {"at": now().isoformat(), "bot": bot, "stations": stations, "events": st.get("crm_ev") or [], "questions": asks}
+    data = {"at": now().isoformat(), "full": full, "bot": bot, "stations": stations, "events": st.get("crm_ev") or [], "questions": asks}
     with open(STATE + ".crm", "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, default=str)
     st["crm_at"] = now().isoformat()
+    if full:
+        st["crm_full_at"] = st["crm_at"]
 
 
 def probe(api):
@@ -5524,12 +5569,12 @@ def main():
         safe(tg, st, "быстрые ответы", write_snapshot, st, dtek, api)
     safe(tg, st, "выгрузка CRM", crm_collect, st, tg)
     if mode in ("check", "cmd", "crm"):
-        safe(tg, st, "выгрузка CRM", crm_export, st, mode == "crm")
+        safe(tg, st, "выгрузка CRM", crm_export, st, mode == "crm", api)
     # Память сохраняется в кэш каждый запуск, а в репозиторий - только когда изменилось важное
     # (клиенты, очереди, отключения, отправленные сообщения) или раз в 6 часов как резервная копия.
     def durable(x):
         x = json.loads(json.dumps(x, sort_keys=True, ensure_ascii=False))
-        for k in ("last_check", "last_check_at", "alerts_at", "committed_at", "saved_at", "dev_fail", "api_fail", "api_fail_since", "last_err", "err_sent", "hcache", "kb_sent", "crm_at",
+        for k in ("last_check", "last_check_at", "alerts_at", "committed_at", "saved_at", "dev_fail", "api_fail", "api_fail_since", "last_err", "err_sent", "hcache", "kb_sent", "crm_at", "crm_full_at",
                   "wx", "deye_tok"):
             x.pop(k, None)
         x.get("tg", {}).pop("done", None)
@@ -5541,7 +5586,7 @@ def main():
                       "dkw_h", "last_soc_t", "soc_sus", "miss_n", "gen_flip", "gen_bad", "gen_drain", "ph_over", "f_h", "gen_why", "gen_t", "v_h", "gen_sc", "gen_strong",
                       # телеметрия, которая меняется почти каждую проверку: в репозиторий из-за неё не коммитим
                       # (в кэше она есть всегда, в репозиторий попадает с резервной копией раз в 6 часов)
-                      "mi_t", "mi_now", "mi_gen", "mi_day", "pvk_h", "gen_port_seen", "gen_port_n", "off_seen", "off_first"):
+                      "mi_t", "mi_now", "mi_gen", "mi_day", "pvk_h", "gen_port_seen", "gen_port_n", "off_seen", "off_first", "al_log"):
                 q.pop(k, None)
         return x
 
