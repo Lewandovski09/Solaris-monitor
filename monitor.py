@@ -184,10 +184,21 @@ def save_state(st):
 
 
 # ---------------------------------------------------------------- Telegram
+SALES_MARKS = ("💼", "👍", "📣")  # «Кому что предложить», повод попросить рекомендацию, цифры для соцсетей - в раздел «Продажи»
+
+
+def staff_target(raw):
+    """TELEGRAM_CHAT_ID: «-100123» - группа целиком; «-100123/7» - раздел 7; «-100123/7/9» - ещё и раздел продаж 9."""
+    a = [x.strip() for x in str(raw or "").split("/")]
+    th = [int(x) if x.isdigit() else None for x in a[1:3]] + [None, None]
+    return a[0], th[0], th[1]
+
+
 class Telegram:
     def __init__(self):
         self.token = env("TELEGRAM_TOKEN")
-        self.staff = env("TELEGRAM_CHAT_ID")
+        self.staff, self.th_main, self.th_sales = staff_target(env("TELEGRAM_CHAT_ID"))
+        self.th_reply = None  # раздел, из которого пришла команда: ответ уходит туда же
         self.sent = 0
         self.last_id = None
         self.blocked = set()
@@ -250,6 +261,8 @@ class Telegram:
             body["reply_markup"] = markup
         if silent:
             body["disable_notification"] = True
+        if str(chat) == str(self.staff) and self.thread(text):
+            body["message_thread_id"] = self.thread(text)
         r = None
         try:
             r = requests.post(f"https://api.telegram.org/bot{self.token}/sendMessage", json=body, timeout=20)
@@ -259,6 +272,9 @@ class Telegram:
                 except Exception:
                     wait = 2
                 time.sleep(min(max(wait, 1), 10))
+                r = requests.post(f"https://api.telegram.org/bot{self.token}/sendMessage", json=body, timeout=20)
+            if r.status_code == 400 and body.get("message_thread_id") and "thread not found" in r.text:  # раздел удалили - пишем в общий
+                body.pop("message_thread_id")
                 r = requests.post(f"https://api.telegram.org/bot{self.token}/sendMessage", json=body, timeout=20)
         except Exception:
             print("Telegram: ошибка сети")
@@ -307,6 +323,14 @@ class Telegram:
 
     def staff_msg(self, text):
         return self.send(self.staff, text)
+
+    def thread(self, text=""):
+        """Раздел группы сотрудников для этого сообщения (None - группа без разделов)."""
+        if not self.th_main:
+            return None
+        if self.th_reply:
+            return self.th_reply
+        return self.th_sales if self.th_sales and str(text).lstrip().startswith(SALES_MARKS) else self.th_main
 
     def quiet(self):
         """Тихие часы у клиентов: с 23:00 до 07:00 по Киеву."""
@@ -2969,7 +2993,7 @@ def write_snapshot(st, dtek, api=None):
         return
     if api is not None:
         safe(Telegram(), st, "кэш истории", warm_cache, api, st, now())
-    staff = env("TELEGRAM_CHAT_ID")
+    staff = staff_target(env("TELEGRAM_CHAT_ID"))[0]
     chats = {}
     deadline = time.time() + 120  # на всё не больше 2 минут: следующий запуск через 2 минуты
     base = json.dumps({k: v for k, v in st.items() if k not in ("hcache", "await")}, sort_keys=True, default=str)
@@ -3118,8 +3142,57 @@ def commands(tg, st, dtek=None, api=None):
         handle_update(tg, st, u, dtek, api)
 
 
+def staff_moved(tg, st):
+    """Группу сотрудников сменили. Номера сообщений в новой группе другие: старые вопросы клиентов больше нельзя
+    сопоставлять по номеру, иначе обычная переписка сотрудников ушла бы клиенту."""
+    if not tg.token or not tg.staff:
+        return
+    tg.th_sales = tg.th_sales or (st.get("th_sales") if st.get("staff_chat") == tg.staff else None)
+    if st.get("staff_chat") == tg.staff:
+        return
+    if st.get("staff_chat") is None and not tg.th_main:
+        st["staff_chat"] = tg.staff  # первый запуск этой версии в прежней группе
+        return
+    cut = (now() - timedelta(days=7)).isoformat()
+    wait = sorted({str(a.get("who") or "клиент") for a in (st.get("ask") or {}).values() if not a.get("answered") and a.get("at", "") >= cut})
+    ok = tg.staff_msg("✅ <b>Бот станций Deye теперь работает здесь.</b>\nСюда приходят неисправности и вопросы клиентов. На вопрос отвечайте "
+                      "свайпом — бот перешлёт ответ клиенту. Меню: /menu\n\n"
+                      "Чтобы предложения клиентам приходили отдельно, напишите <code>/prodazhi</code> в разделе «Продажи»."
+                      + (f"\n\n⚠️ Без ответа за неделю остались вопросы в прежней группе: {', '.join(wait)}. Напишите им сами." if wait else ""))
+    if not ok:
+        print("Новая группа не приняла сообщение: бот ещё не добавлен?")
+        return  # проверки станций и сообщения клиентам идут дальше, в группу попробуем в следующий раз
+    st["ask"] = {}
+    st["staff_chat"] = tg.staff
+    st.pop("th_sales", None)
+    tg.call("setMyCommands", commands=[{"command": c, "description": d} for c, d in STAFF_COMMANDS], scope={"type": "chat", "chat_id": int(tg.staff)})
+
+
 def handle_update(tg, st, u, dtek=None, api=None):
-    """Одно сообщение или нажатие кнопки."""
+    """Одно сообщение или нажатие кнопки. В группе с разделами ответ уходит в тот раздел, откуда спросили."""
+    src = u.get("message") or (u.get("callback_query") or {}).get("message") or {}
+    if tg.th_main and str((src.get("chat") or {}).get("id", "")) == str(tg.staff):
+        th = src.get("message_thread_id") if src.get("is_topic_message") else None
+        cmd = str((u.get("message") or {}).get("text") or "").split(" ")[0].split("@")[0].lower()
+        if cmd == "/prodazhi":
+            if not th or th == tg.th_main:
+                tg.th_reply = th
+                tg.staff_msg("Эту команду пишут внутри раздела «Продажи».")
+            else:
+                st["th_sales"] = tg.th_sales = tg.th_reply = th
+                tg.staff_msg("✅ Сюда будут приходить предложения клиентам: что допродать, у кого попросить рекомендацию, цифры для соцсетей.")
+            tg.th_reply = None
+            return
+        if th not in (tg.th_main, tg.th_sales):
+            return  # чужой раздел: там свои люди и свои боты
+        tg.th_reply = th
+    try:
+        _handle_update(tg, st, u, dtek, api)
+    finally:
+        tg.th_reply = None
+
+
+def _handle_update(tg, st, u, dtek=None, api=None):
     cq = u.get("callback_query")
     if cq:
         c_chat = str(((cq.get("message") or {}).get("chat") or {}).get("id", ""))
@@ -3263,7 +3336,8 @@ def ask_forward(tg, st, chat, m, text, who):
         if tg.send(tg.staff, head + (f"\n\n{esc(text)}" if text else "") + "\n\n↩️ Вложение — следующим сообщением. "
                    "Ответьте на любое из двух (свайп влево) — бот отправит ответ клиенту.") and tg.last_id:
             ids.append(tg.last_id)
-        r = tg.call("copyMessage", chat_id=tg.staff, from_chat_id=chat, message_id=m.get("message_id"))
+        r = tg.call("copyMessage", chat_id=tg.staff, from_chat_id=chat, message_id=m.get("message_id"),
+                    **({"message_thread_id": tg.thread()} if tg.thread() else {}))
         if (r or {}).get("ok"):
             ids.append((r.get("result") or {}).get("message_id"))
     elif tg.send(tg.staff, f"{head}\n\n{esc(text)}{how}") and tg.last_id:
@@ -3555,7 +3629,7 @@ def staff_command(tg, st, cmd, arg):
     elif cmd == "/health":
         tg.staff_msg(health(st))
     elif cmd == "/id":  # айди этой группы - нужен для TELEGRAM_CHAT_ID в Vercel
-        tg.staff_msg(f"Айди этой группы (для TELEGRAM_CHAT_ID): <code>{esc(str(tg.staff))}</code>")
+        tg.staff_msg(f"Айди этой группы (для TELEGRAM_CHAT_ID): <code>{esc(str(tg.staff) + (f'/{tg.th_main}' if tg.th_main else ''))}</code>")
     elif cmd == "/akb":
         m = re.match(r"(.+?)\s+(\d+(?:[.,]\d+)?)\s*(квт.*|kwh)?\s*$", arg, re.I)
         sid, err = find_station(st, m.group(1) if m else arg)
@@ -5355,6 +5429,7 @@ def main():
     st_ref[0] = st
     tg.outbox = st.setdefault("outbox", [])
     tg.kb_fn = lambda chat: kb_for(st, chat)
+    safe(tg, st, "смена группы", staff_moved, tg, st)
     tg.kb_seen = st.setdefault("kb_sent", {})
     before = json.dumps(st, sort_keys=True, ensure_ascii=False)
     if mode not in ("test", "peek", "probe"):

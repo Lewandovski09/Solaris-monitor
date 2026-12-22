@@ -40,11 +40,12 @@ function gh(path, method, body) {
 async function alert(text, force) {
   if (!process.env.TELEGRAM_TOKEN || !process.env.TELEGRAM_CHAT_ID) return;
   if (!force && new Date().getUTCMinutes() % 30 >= 2) return;
+  const [chat, th] = String(process.env.TELEGRAM_CHAT_ID).split("/");
   try {
     await fetch("https://api.telegram.org/bot" + process.env.TELEGRAM_TOKEN + "/sendMessage", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ chat_id: process.env.TELEGRAM_CHAT_ID, text, parse_mode: "HTML" }),
+      body: JSON.stringify({ chat_id: chat.trim(), ...(Number(th) ? { message_thread_id: Number(th) } : {}), text, parse_mode: "HTML" }),
     });
   } catch (e) {}
 }

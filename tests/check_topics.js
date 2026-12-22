@@ -1,0 +1,12 @@
+const c=require("crypto");Object.assign(process.env,{TELEGRAM_CHAT_ID:"-1002/7",TELEGRAM_TOKEN:"11:t",INBOX_KEY:"k",GITHUB_TOKEN:"g"});
+const log=[];const snap={at:Date.now()/1000,chats:{"-1002":{t:{"/menu":["меню",null]},cb:{"S:*":["сводка",null]},kb:null}},clear:[]};
+const iv=c.randomBytes(16),e=c.createCipheriv("aes-256-cbc",c.createHash("sha256").update("k").digest(),iv),sn=iv.toString("hex")+"\n"+Buffer.concat([e.update(JSON.stringify(snap)),e.final()]).toString("base64");
+globalThis.fetch=async(u,o={})=>{log.push([u,o.body&&JSON.parse(o.body)]);return new Response(u.includes("snapshot.enc")?sn:"{}")};
+const h=require("../webhook/api/tg.js"),A=require("assert");
+const go=async b=>{log.length=0;const r={};const res={status:s=>(r.s=s,res),send:x=>(r.b=x,res),json:x=>(r.b=x,res)};await h({method:"POST",headers:{"x-telegram-bot-api-secret-token":c.createHash("sha256").update("tg:k").digest("hex")},body:b},res);return{r,sent:log.filter(x=>x[0].includes("sendMessage")).map(x=>x[1]),put:log.some(x=>x[0].includes("/inbox/"))}};
+const m=(th,text,x={})=>({update_id:5,message:{message_id:1,chat:{id:-1002,type:"supergroup"},from:{id:9},text,message_thread_id:th,is_topic_message:true,...x}});
+(async()=>{let x=await go(m(7,"/menu"));A.equal(x.sent[0].message_thread_id,7);A(!x.put);
+x=await go(m(7,"привет",{reply_to_message:{message_id:7,from:{id:77,is_bot:true},forum_topic_created:{}}}));A(!x.put&&!x.sent.length);
+x=await go(m(7,"ответ",{reply_to_message:{message_id:50,from:{id:11,is_bot:true}}}));A(x.put);
+x=await go(m(3,"/status"));A(!x.put);x=await go(m(33,"/prodazhi"));A(x.put&&!x.sent.length);
+x=await go({update_id:6,callback_query:{id:"1",data:"S:*",message:{message_id:4,chat:{id:-1002},message_thread_id:33,is_topic_message:true}}});A.equal(x.sent[0].message_thread_id,33);console.log("webhook ok")})().catch(e=>{console.error(e);process.exit(1)});
