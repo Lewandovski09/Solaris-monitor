@@ -2,6 +2,9 @@
 // It stores the incoming bot command encrypted in the repo (inbox folder) and wakes the GitHub workflow.
 const crypto = require("crypto");
 
+// TELEGRAM_CHAT_ID: "-100123" or "-100123/7" (7 - topic of the staff group), "-100123/7/9" (9 - sales topic)
+const STAFF = String(process.env.TELEGRAM_CHAT_ID || "").split("/").map((x) => x.trim());
+const BOT_ID = String(process.env.TELEGRAM_TOKEN || "").split(":")[0];
 const REPO = process.env.GITHUB_REPO || "Lewandovski09/Solaris-monitor";
 
 function gh(path, method, body) {
@@ -69,7 +72,7 @@ async function fast(snap, upd) {
   const cq = upd.callback_query;
   const msg = upd.message || {};
   const chat = String(cq ? ((cq.message || {}).chat || {}).id : (msg.chat || {}).id);
-  const staffChat = String(process.env.TELEGRAM_CHAT_ID || "");
+  const staffChat = STAFF[0];
   const isStaff = staffChat && chat === staffChat;
   if (!cq && (msg.chat || {}).type !== "private" && !isStaff) return null;
   let look = cq ? String(cq.data || "") : String(msg.text || "").trim().split("@")[0];
@@ -156,9 +159,10 @@ function cut(text) {
   return t + "…";
 }
 
-function msgBody(chat, text, markup) {
+function msgBody(chat, text, markup, thread) {
   const b = { chat_id: chat, text: cut(text), parse_mode: "HTML", disable_web_page_preview: true };
   if (markup) b.reply_markup = markup;
+  if (thread) b.message_thread_id = thread;
   return b;
 }
 
@@ -198,18 +202,25 @@ module.exports = async (req, res) => {
   const msg = upd.message || {};
   const text = (msg.text || "").trim();
   const isPrivate = (msg.chat || {}).type === "private";
-  const staffChat = String(process.env.TELEGRAM_CHAT_ID || "");
+  const staffChat = STAFF[0];
   const rep = msg.reply_to_message || {};
   // ответ сотрудника (свайпом) на сообщение бота в группе - может быть ответом на вопрос клиента
-  const staffReply = !!staffChat && String((msg.chat || {}).id) === staffChat && !!(rep.from && rep.from.is_bot);
+  const staffReply = !!staffChat && String((msg.chat || {}).id) === staffChat && !rep.forum_topic_created && !!(rep.from && String(rep.from.id) === BOT_ID);
   const media = ["photo", "document", "video", "voice", "audio", "video_note", "sticker", "animation"].some(k => msg[k]);
   // кнопки - всегда; команды - везде; личка клиента - любой текст или вложение (вопросы); группа - ответы на сообщения бота
   if (!upd.update_id) return res.status(200).send("skip");
   const ok = cq || (text.startsWith("/") && text.length <= 300) || ((isPrivate || staffReply) && (text || media) && text.length <= 4000);
   if (!ok) return res.status(200).send("skip");
 
+  // answers go to the topic the question came from
+  const src = cq ? cq.message || {} : msg;
+  const thread = src.is_topic_message ? src.message_thread_id : undefined;
   const chatId = String(cq ? ((cq.message || {}).chat || {}).id : (msg.chat || {}).id);
   const isStaffChat = !!staffChat && chatId === staffChat;
+  // a group with topics: the bot answers only in its own ones, the rest belong to other people and bots.
+  // The sales topic is known to the main program only, so a command from another topic is passed on, not answered here.
+  const own = !isStaffChat || !STAFF[1] || String(thread || "") === STAFF[1] || String(thread || "") === (STAFF[2] || "-");
+  if (!own && !cq && !staffReply && !/^\/(prodazhi|menu|stations|link|links|help|health)(@\S+)?(\s|$)/i.test(text)) return res.status(200).send("skip: other topic");
   let snap = null;
   try { snap = await snapshot(key); } catch (e) { snap = null; }
   if (!allowed(snap, chatId, isStaffChat, cq, msg, text)) return res.status(200).send("skip: unknown chat");
@@ -218,12 +229,12 @@ module.exports = async (req, res) => {
               : res.status(200).send("skip: flood");
   }
 
-  const quick = await fast(snap, upd);
+  const quick = own || cq ? await fast(snap, upd) : null;
   if (quick && process.env.TELEGRAM_TOKEN) {
     // мгновенный ответ из снимка
     if (cq && cq.message && quick.clear && quick.clear.includes(String(cq.data || "").split(":")[0]) && cq.data !== "cq:?")
       tgCall("editMessageReplyMarkup", { chat_id: quick.chat, message_id: cq.message.message_id, reply_markup: { inline_keyboard: [] } });
-    for (const [t, mk] of quick.m) await tgCall("sendMessage", msgBody(quick.chat, t, mk));
+    for (const [t, mk] of quick.m) await tgCall("sendMessage", msgBody(quick.chat, t, mk, thread));
     if (quick.ch) {
       // нажатие что-то меняет: передаём боту, он применит молча (и пришлёт правильный ответ, если этот устарел)
       upd._answered = true; upd._chat = quick.chat; upd._h = quick.h;
@@ -231,7 +242,7 @@ module.exports = async (req, res) => {
       return cq ? res.status(200).json({ method: "answerCallbackQuery", callback_query_id: cq.id }) : res.status(200).send("ok");
     }
   } else if (quick && !cq && quick.m.length === 1 && !quick.ch) {
-    return res.status(200).json(Object.assign({ method: "sendMessage" }, msgBody(quick.chat, quick.m[0][0], quick.m[0][1])));
+    return res.status(200).json(Object.assign({ method: "sendMessage" }, msgBody(quick.chat, quick.m[0][0], quick.m[0][1], thread)));
   }
 
   const iv = crypto.randomBytes(16);
@@ -249,5 +260,5 @@ module.exports = async (req, res) => {
   // Telegram lets a webhook answer with one API call: stop the button spinner / show "typing"
   if (cq) return res.status(200).json(Object.assign({ method: "answerCallbackQuery", callback_query_id: cq.id }, upd._answered ? {} : { text: "⏳ Секунду…" }));
   if (upd._answered) return res.status(200).send("ok");
-  return res.status(200).json({ method: "sendChatAction", chat_id: msg.chat.id, action: "typing" });
+  return res.status(200).json(Object.assign({ method: "sendChatAction", chat_id: msg.chat.id, action: "typing" }, thread ? { message_thread_id: thread } : {}));
 };
