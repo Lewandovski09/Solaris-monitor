@@ -440,7 +440,19 @@
    "inverters": 1,
    "queues": 0,
    "station": 3,
-   "station_latest": []
+   "station_latest": [
+    "batteryPower",
+    "batterySOC",
+    "chargePower",
+    "consumptionPower",
+    "dischargePower",
+    "generationPower",
+    "gridPower",
+    "irradiateIntensity",
+    "lastUpdateTime",
+    "purchasePower",
+    "wirePower"
+   ]
   },
   {
    "capacity_found": true,
