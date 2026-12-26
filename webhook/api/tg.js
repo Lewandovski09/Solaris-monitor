@@ -202,6 +202,11 @@ module.exports = async (req, res) => {
   const msg = upd.message || {};
   const text = (msg.text || "").trim();
   const isPrivate = (msg.chat || {}).type === "private";
+  // группу сотрудников преобразовали, айди в TELEGRAM_CHAT_ID устарел: новый бот кладёт в снимок
+  const from = (cq ? cq.message || {} : msg).chat || {};
+  if (from.id && from.type !== "private" && String(from.id) !== STAFF[0]) {
+    try { const s = ((await snapshot(key)) || {}).staff; if (s && s[0] === String(from.id)) STAFF.splice(0, 3, ...s.map((x) => x || undefined)); } catch (e) {}
+  }
   const staffChat = STAFF[0];
   const rep = msg.reply_to_message || {};
   // ответ сотрудника (свайпом) на сообщение бота в группе - может быть ответом на вопрос клиента

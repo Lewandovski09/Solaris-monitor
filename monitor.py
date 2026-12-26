@@ -198,6 +198,7 @@ class Telegram:
     def __init__(self):
         self.token = env("TELEGRAM_TOKEN")
         self.staff, self.th_main, self.th_sales = staff_target(env("TELEGRAM_CHAT_ID"))
+        self.old_staff, self.new_staff = self.staff, None  # группу преобразовали в супергруппу: у неё новый айди (staff_follow)
         self.th_reply = None  # раздел, из которого пришла команда: ответ уходит туда же
         self.sent = 0
         self.last_id = None
@@ -273,6 +274,11 @@ class Telegram:
                     wait = 2
                 time.sleep(min(max(wait, 1), 10))
                 r = requests.post(f"https://api.telegram.org/bot{self.token}/sendMessage", json=body, timeout=20)
+            if r.status_code == 400 and str(chat) == str(self.staff) and self.moved(r):
+                chat = body["chat_id"] = self.staff
+                if self.thread(text):
+                    body["message_thread_id"] = self.thread(text)
+                r = requests.post(f"https://api.telegram.org/bot{self.token}/sendMessage", json=body, timeout=20)
             if r.status_code == 400 and body.get("message_thread_id") and "thread not found" in r.text:  # раздел удалили - пишем в общий
                 body.pop("message_thread_id")
                 r = requests.post(f"https://api.telegram.org/bot{self.token}/sendMessage", json=body, timeout=20)
@@ -295,7 +301,11 @@ class Telegram:
         if r.status_code == 403 and str(chat) != str(self.staff):
             self.blocked.add(str(chat))  # клиент заблокировал бота или удалил чат
         if not r.ok:
-            print("Telegram: сообщение не ушло, код", r.status_code)
+            try:
+                why = re.sub(r"-?\d{6,}", "…", str(r.json().get("description") or ""))[:120]  # журнал открытый: айди не пишем
+            except Exception:
+                why = ""
+            print("Telegram: сообщение не ушло, код", r.status_code, "(группа сотрудников)" if str(chat) == str(self.staff) else "(клиент)", why)
         return r.ok
 
     def flush(self):
@@ -323,6 +333,24 @@ class Telegram:
 
     def staff_msg(self, text):
         return self.send(self.staff, text)
+
+    def moved(self, r):
+        """Группу сотрудников преобразовали (включили разделы) - Telegram отвечает 400 и сообщает новый айди."""
+        try:
+            new = str((r.json().get("parameters") or {}).get("migrate_to_chat_id") or "")
+        except Exception:
+            return False
+        if not new or new == str(self.staff):
+            return False
+        self.follow(new)
+        self.new_staff = new
+        print("Telegram: у группы сотрудников новый айди, пишем туда")
+        return True
+
+    def follow(self, new):
+        self.staff = new
+        topic = env("STAFF_TOPIC") or ""
+        self.th_main = self.th_main or (int(topic) if topic.isdigit() else None)
 
     def thread(self, text=""):
         """Раздел группы сотрудников для этого сообщения (None - группа без разделов)."""
@@ -2993,7 +3021,10 @@ def write_snapshot(st, dtek, api=None):
         return
     if api is not None:
         safe(Telegram(), st, "кэш истории", warm_cache, api, st, now())
-    staff = staff_target(env("TELEGRAM_CHAT_ID"))[0]
+    who, to = Telegram(), st.get("staff_to") or {}
+    if to.get("from") == who.old_staff:
+        who.follow(to["to"])
+    staff = who.staff
     chats = {}
     deadline = time.time() + 120  # на всё не больше 2 минут: следующий запуск через 2 минуты
     base = json.dumps({k: v for k, v in st.items() if k not in ("hcache", "await")}, sort_keys=True, default=str)
@@ -3063,7 +3094,7 @@ def write_snapshot(st, dtek, api=None):
         chats[str(staff)] = {"kb": None, "t": t_ans, "cb": cb_ans}
     # «известные» чаты без готовых ответов: ещё выбирают очередь. Остальным незнакомцам Vercel пропускает только шаги подключения
     known = sorted({str(c) for p in st["stations"].values() for c in (p.get("pending") or {})} - set(chats))
-    data = json.dumps({"at": int(time.time()), "v": 2, "clear": list(CLEAR_KINDS), "chats": chats, "save": save, "known": known,
+    data = json.dumps({"at": int(time.time()), "v": 2, "clear": list(CLEAR_KINDS), "chats": chats, "save": save, "known": known, "staff": [str(who.staff or ""), str(who.th_main or ""), str(st.get("th_sales") or who.th_sales or "")],
                        "saved_txt": f"Змінити можна будь-коли кнопкою «{BTN_SAVE}». За який період порахувати?"}, ensure_ascii=False).encode("utf-8")
     iv = secrets.token_hex(16)
     r = subprocess.run(["openssl", "enc", "-aes-256-cbc", "-base64", "-A", "-K", hashlib.sha256(key.encode()).hexdigest(), "-iv", iv],
@@ -3140,6 +3171,28 @@ def commands(tg, st, dtek=None, api=None):
                     tg.send(chat_a, text_m, mk)
             continue
         handle_update(tg, st, u, dtek, api)
+
+
+def staff_follow(tg, st):
+    """Группу преобразовали в супергруппу с разделами: старый айди из TELEGRAM_CHAT_ID больше не принимает сообщения.
+    Новый айди Telegram называет сам; помним его в (зашифрованной) памяти, пока секрет не поменяют."""
+    if not tg.token or not tg.staff:
+        return
+    x = st.get("staff_to") or {}
+    if x and x.get("from") != tg.old_staff:
+        st.pop("staff_to")  # секрет поменяли - дальше живём по нему
+        x = {}
+    if x:
+        tg.follow(x["to"])
+        return
+    if not str(tg.staff).startswith("-100"):  # только обычную группу можно преобразовать
+        try:  # «печатает…» никто не увидит, а новый айди узнаем сразу, не дожидаясь первой поломки
+            tg.moved(requests.post(f"https://api.telegram.org/bot{tg.token}/sendChatAction",
+                                   json={"chat_id": tg.staff, "action": "typing"}, timeout=20))
+        except Exception:
+            pass
+    if tg.new_staff:
+        st["staff_to"] = {"from": tg.old_staff, "to": tg.new_staff}
 
 
 def staff_moved(tg, st):
@@ -5474,6 +5527,7 @@ def main():
     st_ref[0] = st
     tg.outbox = st.setdefault("outbox", [])
     tg.kb_fn = lambda chat: kb_for(st, chat)
+    safe(tg, st, "айди группы", staff_follow, tg, st)
     safe(tg, st, "смена группы", staff_moved, tg, st)
     tg.kb_seen = st.setdefault("kb_sent", {})
     before = json.dumps(st, sort_keys=True, ensure_ascii=False)
