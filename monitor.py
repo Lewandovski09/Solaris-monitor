@@ -190,6 +190,7 @@ SALES_MARKS = ("💼", "👍", "📣")  # «Кому что предложить
 # Вопросы и подключения клиентов, допродажи, сбои самого бота и всё незнакомое - в «Сервис».
 STATION_RX = re.compile(r"\s*[🛠🔴🟢🧽🔋⚙🧩ℹ🔧🔌🔁⚠✅]\ufe0f?\s*<b>(?!Deye Cloud|Бот станций|Диагностика)")
 CRM_STATIONS = "https://solaris-crm.pages.dev/#srv/flt"
+FIXED_RX = re.compile(r"\s*[🟢✅ℹ]")  # «снова на связи» и справки: делать ничего не нужно, кнопок действий нет
 
 
 def staff_target(raw):
@@ -211,6 +212,7 @@ class Telegram:
         self.last_id = None
         self.blocked = set()
         self.kb_fn = None  # клавиатура клиента своя: кнопка «Виробіток» только у тех, у кого есть панели
+        self.sid_fn = None  # название станции из сообщения -> её номер в Deye
         self.kb_seen = None  # какие кнопки у какого клиента уже стоят (st["kb_sent"])
         self.mute = None  # чат, которому Vercel уже ответил мгновенно: сообщения не шлём, а запоминаем для сверки
         self.muted = []
@@ -257,8 +259,8 @@ class Telegram:
         if self.mute is not None and str(chat) == str(self.mute):
             self.muted.append((text, markup))
             return True
-        if not markup and str(chat) == str(self.staff) and self.th_st and not self.th_reply and self.thread(text) == self.th_st:
-            markup = {"inline_keyboard": [[{"text": "Открыть в CRM", "url": CRM_STATIONS}]]}
+        if not markup and str(chat) == str(self.staff) and self.th_st and not self.th_reply:
+            markup = self.staff_kb(text)
         parts = split_html(text, 4000)
         thread = self.thread(text) if str(chat) == str(self.staff) else None  # продолжение длинного сообщения - в тот же раздел
         ok = True
@@ -343,6 +345,20 @@ class Telegram:
 
     def staff_msg(self, text):
         return self.send(self.staff, text)
+
+    def staff_kb(self, text):
+        """Кнопки под сообщением сотрудникам: «kc» - создать обращение в CRM, «ks» - разобрались, «kt» - задача нажавшему."""
+        crm = [{"text": "Открыть в CRM", "url": CRM_STATIONS}]
+        name = re.match(r"\s*\S+\s*<b>(.+?)</b>", str(text))
+        sid = self.sid_fn(html.unescape(name.group(1))) if name and self.sid_fn else ""
+        if self.thread(text) == self.th_st:
+            if not sid or FIXED_RX.match(str(text)):
+                return {"inline_keyboard": [crm]}
+            return {"inline_keyboard": [[{"text": "🛠 Создать обращение", "callback_data": f"kc:{sid}"}],
+                                        [{"text": "✅ Разобрались", "callback_data": f"ks:{sid}"}], crm]}
+        if str(text).lstrip().startswith(("💡", "💼")):
+            return {"inline_keyboard": [[{"text": "📞 Беру, позвоню клиенту" if sid else "📞 Беру, обзвоню клиентов", "callback_data": f"kt:{sid}"}]]}
+        return None
 
     def moved(self, r):
         """Группу сотрудников преобразовали (включили разделы) - Telegram отвечает 400 и сообщает новый айди."""
@@ -3185,6 +3201,52 @@ def commands(tg, st, dtek=None, api=None):
         handle_update(tg, st, u, dtek, api)
 
 
+def station_by_name(st, name):
+    return next((sid for sid, p in st["stations"].items() if name.strip() and name.strip() in (str(p.get("name") or "").strip(), str(p.get("title") or "").strip())), "")
+
+
+def staff_act(tg, st, cq):
+    """Кнопка под сообщением о станции или допродаже. Обращение и задачу создаёт Solaris CRM: список действий уходит с ближайшей
+    выгрузкой и повторяется 6 часов (CRM второй раз то же самое не создаёт), поэтому сбой связи нажатие не теряет."""
+    kind, _, sid = str(cq.get("data") or "").partition(":")
+    m, f = cq.get("message") or {}, cq.get("from") or {}
+    mid, text = m.get("message_id"), str(m.get("text") or "")
+    who = " ".join(x for x in (f.get("first_name"), f.get("last_name")) if x)[:60] or "Сотрудник"
+    acts = st.setdefault("crm_acts", {})
+    for k in [k for k, v in acts.items() if v.get("at", "") < (now() - timedelta(hours=6)).isoformat()]:
+        acts.pop(k)
+    key = f"b{kind[1]}{mid}"
+    if not mid or not text or key in acts:
+        return
+    first, _, rest = text.partition("\n")
+    head = re.sub(r"^\W*", "", first)
+    if kind == "kc":
+        p = st["stations"].get(sid) or {}
+        for n in (p.get("title"), p.get("name")):
+            n = re.sub(r"^\W*", "", str(n or ""))
+            if n and head.startswith(n):
+                head = head[len(n):].lstrip(" :")
+                break
+        body = rest.split("\nКак посчитано")[0].split("\nКак определено")[0].strip()
+        acts[key] = {"k": "srv", "id": key, "sid": sid, "text": (head[:1].upper() + head[1:] + ("\n" + body if body else ""))[:1500], "name": who, "tg": str(f.get("id") or ""), "at": now().isoformat()}
+        add = f"🛠 Обращение создаёт {who}"
+    elif kind == "kt":
+        acts[key] = {"k": "todo", "id": key, "sid": sid, "text": "Предложить увеличить резерв" if sid and "резерв" in first else "Позвонить клиенту" if sid else "Обзвонить клиентов по списку «Кому что предложить»",
+                     "name": who, "tg": str(f.get("id") or ""), "at": now().isoformat()}
+        add = f"📞 Взял {who}, позвонит до завтра"
+    else:
+        for e in st.get("crm_ev") or []:
+            if str(e.get("text") or "").strip()[:300] == text.strip()[:300]:
+                e["done"] = {"by": who, "at": now().isoformat()}
+        acts[key] = {"k": "seen", "id": key, "at": now().isoformat()}
+        add = f"✅ Разобрались: {who}, {now().strftime('%d.%m %H:%M')}"
+    st.pop("crm_at", None)  # выгрузить сразу, не дожидаясь пяти минут
+    old = (m.get("reply_markup") or {}).get("inline_keyboard") or []
+    keep = [r for r in old if r and (r[0].get("url") or (kind == "kc" and str(r[0].get("callback_data", "")).startswith("ks:")))]
+    tg.call("editMessageText", chat_id=(m.get("chat") or {}).get("id"), message_id=mid, text=(text[:4096 - len(add) - 2] + "\n\n" + add),
+            entities=m.get("entities") or [], disable_web_page_preview=True, reply_markup={"inline_keyboard": keep})
+
+
 def staff_follow(tg, st):
     """Группу преобразовали в супергруппу с разделами: старый айди из TELEGRAM_CHAT_ID больше не принимает сообщения.
     Новый айди Telegram называет сам; помним его в (зашифрованной) памяти, пока секрет не поменяют."""
@@ -3262,6 +3324,10 @@ def _handle_update(tg, st, u, dtek=None, api=None):
     if cq:
         c_chat = str(((cq.get("message") or {}).get("chat") or {}).get("id", ""))
         c_who = esc(" ".join(x for x in ((cq.get("from") or {}).get("first_name"), (cq.get("from") or {}).get("last_name")) if x) or "клиент")
+        if str(cq.get("data", "")).split(":")[0] in ("kc", "ks", "kt"):
+            if c_chat == str(tg.staff):
+                staff_act(tg, st, cq)
+            return
         if c_chat:
             mid = (cq.get("message") or {}).get("message_id")
             if mid and str(cq.get("data", "")).split(":")[0] in CLEAR_KINDS and cq.get("data") != "cq:?":
@@ -5394,7 +5460,8 @@ def crm_export(st, force=False, api=None):
     for k, a in (st.get("ask") or {}).items():
         objs = [str((p.get("title") or p.get("name") or "")) for sid, p in st["stations"].items() if a.get("chat") in (p.get("clients") or [])]
         asks.append({"id": k, "who": re.sub(r"<[^>]+>", "", str(a.get("who") or "")), "at": a.get("at"), "answered": a.get("answered"), "objects": objs})
-    data = {"at": now().isoformat(), "full": full, "bot": bot, "stations": stations, "events": st.get("crm_ev") or [], "questions": asks}
+    data = {"at": now().isoformat(), "full": full, "bot": bot, "stations": stations, "events": st.get("crm_ev") or [], "questions": asks,
+            "acts": [a for a in (st.get("crm_acts") or {}).values() if a["k"] != "seen"]}
     with open(STATE + ".crm", "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, default=str)
     st["crm_at"] = now().isoformat()
@@ -5539,6 +5606,7 @@ def main():
     st_ref[0] = st
     tg.outbox = st.setdefault("outbox", [])
     tg.kb_fn = lambda chat: kb_for(st, chat)
+    tg.sid_fn = lambda name: station_by_name(st, name)
     safe(tg, st, "айди группы", staff_follow, tg, st)
     safe(tg, st, "смена группы", staff_moved, tg, st)
     tg.kb_seen = st.setdefault("kb_sent", {})

@@ -17,14 +17,15 @@ def main():
     events, asks = d.get("events", [])[-400:], d.get("questions", [])[-200:]
     if not d.get("full", True):  # между полными выгрузками - только свежее; с запасом в 3 часа, если отправка не прошла
         cut = (datetime.fromisoformat(d["at"]) - timedelta(hours=3)).isoformat()
-        events = [e for e in events if str(e.get("at") or "") >= cut]
+        events = [e for e in events if max(str(e.get("at") or ""), str((e.get("done") or {}).get("at") or "")) >= cut]
         asks = [q for q in asks if max(str(q.get("at") or ""), str(q.get("answered") or "")) >= cut]
     for e in events:
         ops.append({"col": "botevents", "id": "e_" + str(e["id"]), "data": e, "merge": True})
     for q in asks:
         ops.append({"col": "botq", "id": "q_" + str(q["id"]), "data": q, "merge": True})
-    for i in range(0, len(ops), 200):
-        req = urllib.request.Request(url, data=json.dumps({"ops": ops[i:i + 200]}, ensure_ascii=False, default=str).encode(),
+    acts = d.get("acts") or []  # кнопки «Создать обращение» и «Беру» - с первой пачкой: CRM знает, что повтор создавать не нужно
+    for i in range(0, len(ops) or 1, 200):
+        req = urllib.request.Request(url, data=json.dumps({"ops": ops[i:i + 200], **({"acts": acts} if acts and not i else {})}, ensure_ascii=False, default=str).encode(),
                                      headers={"Content-Type": "application/json", "Authorization": "Bearer " + key, "User-Agent": "solaris-monitor"})
         with urllib.request.urlopen(req, timeout=30) as r:
             print("CRM:", r.status, r.read()[:120])
