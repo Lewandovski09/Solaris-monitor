@@ -186,6 +186,11 @@ def save_state(st):
 # ---------------------------------------------------------------- Telegram
 SALES_MARKS = ("💼", "👍", "📣")  # «Кому что предложить», повод попросить рекомендацию, цифры для соцсетей - в раздел «Продажи»
 
+# О конкретной станции: значок и сразу жирным её название («🛠 <b>ПБС</b>: …») - в раздел «Станции» (решение владельца 28.12.2026).
+# Вопросы и подключения клиентов, допродажи, сбои самого бота и всё незнакомое - в «Сервис».
+STATION_RX = re.compile(r"\s*[🛠🔴🟢🧽🔋⚙🧩ℹ🔧🔌🔁⚠✅]\ufe0f?\s*<b>(?!Deye Cloud|Бот станций|Диагностика)")
+CRM_STATIONS = "https://solaris-crm.pages.dev/#srv/flt"
+
 
 def staff_target(raw):
     """TELEGRAM_CHAT_ID: «-100123» - группа целиком; «-100123/7» - раздел 7; «-100123/7/9» - ещё и раздел продаж 9."""
@@ -199,6 +204,8 @@ class Telegram:
         self.token = env("TELEGRAM_TOKEN")
         self.staff, self.th_main, self.th_sales = staff_target(env("TELEGRAM_CHAT_ID"))
         self.old_staff, self.new_staff = self.staff, None  # группу преобразовали в супергруппу: у неё новый айди (staff_follow)
+        topic = env("STATION_TOPIC") or ""
+        self.th_st = int(topic) if topic.isdigit() else None  # раздел «Станции»: действует, только если у группы есть разделы
         self.th_reply = None  # раздел, из которого пришла команда: ответ уходит туда же
         self.sent = 0
         self.last_id = None
@@ -250,20 +257,23 @@ class Telegram:
         if self.mute is not None and str(chat) == str(self.mute):
             self.muted.append((text, markup))
             return True
+        if not markup and str(chat) == str(self.staff) and self.th_st and not self.th_reply and self.thread(text) == self.th_st:
+            markup = {"inline_keyboard": [[{"text": "Открыть в CRM", "url": CRM_STATIONS}]]}
         parts = split_html(text, 4000)
+        thread = self.thread(text) if str(chat) == str(self.staff) else None  # продолжение длинного сообщения - в тот же раздел
         ok = True
         for i, part in enumerate(parts):
-            ok = self._send1(chat, part, markup if i == len(parts) - 1 else None, silent) and ok
+            ok = self._send1(chat, part, markup if i == len(parts) - 1 else None, silent, thread) and ok
         return ok
 
-    def _send1(self, chat, text, markup, silent):
+    def _send1(self, chat, text, markup, silent, thread=None):
         body = {"chat_id": chat, "text": text, "parse_mode": "HTML", "disable_web_page_preview": True}
         if markup:
             body["reply_markup"] = markup
         if silent:
             body["disable_notification"] = True
-        if str(chat) == str(self.staff) and self.thread(text):
-            body["message_thread_id"] = self.thread(text)
+        if str(chat) == str(self.staff) and (thread or self.thread(text)):
+            body["message_thread_id"] = thread or self.thread(text)
         r = None
         try:
             r = requests.post(f"https://api.telegram.org/bot{self.token}/sendMessage", json=body, timeout=20)
@@ -358,6 +368,8 @@ class Telegram:
             return None
         if self.th_reply:
             return self.th_reply
+        if self.th_st and STATION_RX.match(str(text)):
+            return self.th_st
         return self.th_sales if self.th_sales and str(text).lstrip().startswith(SALES_MARKS) else self.th_main
 
     def quiet(self):
@@ -3208,7 +3220,7 @@ def staff_moved(tg, st):
         return
     cut = (now() - timedelta(days=7)).isoformat()
     wait = sorted({str(a.get("who") or "клиент") for a in (st.get("ask") or {}).values() if not a.get("answered") and a.get("at", "") >= cut})
-    ok = tg.staff_msg("✅ <b>Бот станций Deye теперь работает здесь.</b>\nСюда приходят неисправности и вопросы клиентов. На вопрос отвечайте "
+    ok = tg.staff_msg("✅ <b>Бот станций Deye теперь работает здесь.</b>\nСюда приходят вопросы клиентов и предложения для них, неисправности — в раздел «Станции». На вопрос отвечайте "
                       "свайпом — бот перешлёт ответ клиенту. Меню: /menu\n\n"
                       "Чтобы предложения клиентам приходили отдельно, напишите <code>/prodazhi</code> в разделе «Продажи»."
                       + (f"\n\n⚠️ Без ответа за неделю остались вопросы в прежней группе: {', '.join(wait)}. Напишите им сами." if wait else ""))
@@ -3236,7 +3248,7 @@ def handle_update(tg, st, u, dtek=None, api=None):
                 tg.staff_msg("✅ Сюда будут приходить предложения клиентам: что допродать, у кого попросить рекомендацию, цифры для соцсетей.")
             tg.th_reply = None
             return
-        if th not in (tg.th_main, tg.th_sales):
+        if th not in (tg.th_main, tg.th_sales, tg.th_st):
             return  # чужой раздел: там свои люди и свои боты
         tg.th_reply = th
     try:
@@ -5340,7 +5352,7 @@ def crm_collect(st, tg):
     t = now().isoformat()
     for txt in tg.staff_log:
         plain = re.sub(r"<[^>]+>", "", str(txt)).replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", '"').replace("&amp;", "&")
-        ev.append({"id": hashlib.sha1((t + plain).encode("utf-8")).hexdigest()[:12], "at": t, "text": plain[:1500]})
+        ev.append({"id": hashlib.sha1((t + plain).encode("utf-8")).hexdigest()[:12], "at": t, "text": plain[:4000]})
     cut = (now() - timedelta(days=30)).isoformat()
     st["crm_ev"] = [e for e in ev if e.get("at", "") >= cut][-400:]
 

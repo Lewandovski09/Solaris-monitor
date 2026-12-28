@@ -28,4 +28,15 @@ M.ask_forward(tg,S,"55",{"message_id":3},"Когда ТО?","Иван"); q=[x fo
 k=list(S["ask"])[0]; M.handle_update(tg,S,up(7,"Завтра",reply_to_message={"message_id":int(k)})); a=[x for x in log if x[0]=="sendMessage" and "Відповідь" in x[1]["text"]][-1][1]; assert a["chat_id"]=="55" and "message_thread_id" not in a
 deny.add(7); assert tg.staff_msg("🛠 z") and "message_thread_id" not in log[-1][1]
 os.environ["TELEGRAM_CHAT_ID"]="-1001"; tg=M.Telegram(); S=st(); S.pop("staff_chat"); n=len(log); M.staff_moved(tg,S); assert len(log)==n and S["ask"]; tg.staff_msg("a"); assert "message_thread_id" not in log[-1][1]
+# раздел «Станции»: неисправности и настройки - туда и с кнопкой CRM, остальное - в «Сервис»
+deny.clear(); os.environ.update(TELEGRAM_CHAT_ID="-1002/7",STATION_TOPIC="29"); tg=M.Telegram(); S=st(); S["staff_chat"]="-1002"; M.staff_moved(tg,S)
+for t in ("🛠 <b>ПБС</b>: ошибка","⚙️ <b>.Tysha</b>: батарея","ℹ️ <b>X</b>: ёмкость","⚠️ <b>X</b>: света нет","🔴 <b>X</b>: не на связи","🟢 <b>X</b>: снова","✅ <b>X</b>: данные","🧩 <b>Прошивки не совпадают</b>"):
+    n=len(log); tg.staff_msg(t); assert len(log)==n+1 and log[-1][1]["message_thread_id"]==29 and "Открыть в CRM" in str(log[-1][1]["reply_markup"]),t
+for t in ("💡 <b>ПБС</b>: стоит предложить клиенту увеличить резерв","💼 <b>Кому</b>","👍 <b>X</b>","📣 <b>Ц</b>","👤 И подключился к <b>X</b>","🐞 <b>Ошибка в программе</b>","⏸ <b>Проверки</b>","⚠️ <b>Deye Cloud не отвечает</b>","✅ <b>Deye Cloud снова отвечает</b>","⚠️ Графики ДТЭК","❓ <b>Вопрос от клиента</b>"):
+    tg.staff_msg(t); assert log[-1][1]["message_thread_id"]==7 and "reply_markup" not in log[-1][1],t
+n=len(log); tg.staff_msg("🛠 <b>X</b>: "+"слово "*1200); assert len(log)>n+1 and all(x[1]["message_thread_id"]==29 for x in log[n:]) and "reply_markup" in log[-1][1]
+M.handle_update(tg,S,up(29,"/stations")); assert log[-1][1]["message_thread_id"]==29
+M.handle_update(tg,S,up(7,"/stations ПБС")); assert log[-1][1]["message_thread_id"]==7
+deny.add(29); assert tg.staff_msg("🛠 <b>X</b>") and "message_thread_id" not in log[-1][1]
+os.environ["TELEGRAM_CHAT_ID"]="-1001"; tg=M.Telegram(); tg.staff_msg("🛠 <b>X</b>"); assert "message_thread_id" not in log[-1][1] and "reply_markup" not in log[-1][1]
 print("monitor ok")
