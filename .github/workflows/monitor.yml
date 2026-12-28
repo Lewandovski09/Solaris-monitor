@@ -31,6 +31,7 @@ jobs:
       TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
       TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
       STAFF_TOPIC: "7"  # раздел «Сервис»: действует, если в TELEGRAM_CHAT_ID раздел не указан
+      STATION_TOPIC: "29"  # раздел «Станции»: неисправности и настройки станций
       STATIONS_JSON: ${{ secrets.STATIONS_JSON }}
       STATE_KEY: ${{ secrets.STATE_KEY }}
       INBOX_KEY: ${{ secrets.INBOX_KEY }}
